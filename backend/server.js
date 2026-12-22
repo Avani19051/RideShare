@@ -85,6 +85,16 @@ async function ensureDriverColumns() {
 ensureDriverColumns().catch((e) =>
   console.warn("groups driver columns ensure error:", e?.message)
 );
+
+// Indexes for the ride list, "my rides" and member lookups
+async function ensureIndexes() {
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS groups_departure_idx ON groups (departure_date);
+    CREATE INDEX IF NOT EXISTS groups_created_by_idx ON groups (created_by);
+    CREATE INDEX IF NOT EXISTS group_members_uid_idx ON group_members (uid);
+  `);
+}
+ensureIndexes().catch((e) => console.warn("index ensure error:", e?.message));
 const cleanText = (v, max = 64) => {
   const t = String(v ?? "").replace(/\s+/g, " ").trim();
   return t ? t.slice(0, max) : null;
@@ -171,25 +181,24 @@ function requireAuth(req, res, next) {
     return respondError(res, 401, "invalid or expired token");
   }
 }
-// Optional helper (non-strict) to read uid if available
-function readUser(req) {
-  try {
-    const h = req.headers.authorization || "";
-    const [, token] = h.split(" ");
-    if (!token) return null;
-    const payload = jwt.verify(token, JWT_SECRET);
-    return payload?.uid && isAccessPayload(payload) ? { uid: payload.uid } : null;
-  } catch {
-    return null;
-  }
-}
-
-// Basic rate limiter for auth endpoints (per IP)
+// Login/register limit per IP. Students on campus Wi-Fi can share one public IP,
+// so this is generous; repeated wrong passwords are limited separately below.
 const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { ok: false, error: "Too many requests, please try again later." },
+});
+// Session renewals are counted per session, not per IP: every active student renews
+// about every 15 minutes, so a shared IP would lock out the whole campus.
+const refreshLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 30,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: (req) =>
+    crypto.createHash("sha256").update(String(req.body?.refreshToken || req.ip)).digest("hex"),
   message: { ok: false, error: "Too many requests, please try again later." },
 });
 // Failed logins: max 10 per 15 min for the same IP + email (successful logins don't count)
@@ -225,35 +234,15 @@ function isValidCity(c) {
 }
 
 // -------------------- Group Formatting (ROUTE + YEAR + MUTUALS) --------------------
-async function formatGroupByRow(row, viewer_uid = null) {
-  const gid = row.gid;
+const routeOf = (row) =>
+  [row.start, ...(row.stops ? row.stops.split("|") : []), row.dest].filter(Boolean);
 
-  // include year for each member
-  const m = await pool.query(
-    `SELECT gm.uid, u.name, u.gender, u.year
-     FROM group_members gm
-     LEFT JOIN users u ON u.uid = gm.uid
-     WHERE gm.gid = $1
-     ORDER BY gm.uid`,
-    [gid]
-  );
-  const members = m.rows || [];
-  const cnt = members.length;
-  const seats_left = Math.max(0, (row.capacity || 0) - cnt);
-
-  // Build route array directly from DB row (stops = "A|B|C")
-  const route = [row.start, ...(row.stops ? row.stops.split("|") : []), row.dest].filter(Boolean);
-
-  // Compute mutuals (LinkedIn-style) = shortest degree (max 3) via BFS over accepted connections
-  //   1st = your connection, 2nd = connection of a connection, 3rd = connection of a 2nd
-  let mutual_friends = [];
-  if (viewer_uid && members.length) {
-    const targetUids = members
-      .map(mm => Number(mm.uid))
-      .filter(u => u !== Number(viewer_uid));
-
-    if (targetUids.length) {
-      const q = `
+// How the viewer is connected to each of these people, LinkedIn-style (max 3 steps):
+//   1st = your connection, 2nd = connection of a connection, 3rd = connection of a 2nd
+async function connectionsTo(viewer_uid, targetUids) {
+  const links = new Map();
+  if (!viewer_uid || !targetUids.length) return links;
+  const q = `
         WITH RECURSIVE bfs(uid, depth, path) AS (
           -- start from viewer
           SELECT $1::int AS uid, 0 AS depth, ARRAY[$1::int] AS path
@@ -277,86 +266,107 @@ async function formatGroupByRow(row, viewer_uid = null) {
           AND b.uid = ANY($2::int[])
         ORDER BY u.uid, b.depth ASC, b.path ASC;
       `;
-      const res = await pool.query(q, [viewer_uid, targetUids]);
-      const rows = res.rows || [];
+  const rows = (await pool.query(q, [viewer_uid, targetUids])).rows;
 
-      // Names of the people in between (path = [viewer, ..., member])
-      const viaIds = [...new Set(rows.flatMap(r => (r.path || []).slice(1, -1).map(Number)))];
-      const nameById = new Map();
-      if (viaIds.length) {
-        const n = await pool.query(`SELECT uid, name FROM users WHERE uid = ANY($1::int[])`, [viaIds]);
-        n.rows.forEach(x => nameById.set(Number(x.uid), x.name));
-      }
-
-      // LinkedIn-style labels + who connects you
-      mutual_friends = rows
-        .map(r => {
-          const degree = Number(r.degree);
-          const via = (r.path || []).slice(1, -1).map(id => ({
-            uid: Number(id),
-            name: nameById.get(Number(id)) || `User #${id}`,
-          }));
-          const chain = via.map(v => v.name).join(" → ");
-          return {
-            uid: r.uid,
-            name: r.name,
-            degree,
-            degree_label: ["", "1st", "2nd", "3rd"][degree] || "3rd",
-            via,                       // [] for 1st, [A] for 2nd, [A, B] for 3rd
-            degree_desc:
-              degree === 1 ? "Your connection" :
-              degree === 2 ? `Connection of ${chain}` :
-                             `Connected via ${chain}`,
-          };
-        })
-        .sort((x, y) => x.degree - y.degree || String(x.name).localeCompare(String(y.name)));
-    }
+  // Names of the people in between (path = [viewer, ..., member])
+  const viaIds = [...new Set(rows.flatMap((r) => (r.path || []).slice(1, -1).map(Number)))];
+  const nameById = new Map();
+  if (viaIds.length) {
+    const n = await pool.query(`SELECT uid, name FROM users WHERE uid = ANY($1::int[])`, [viaIds]);
+    n.rows.forEach((x) => nameById.set(Number(x.uid), x.name));
   }
 
-  const mutual_count = mutual_friends.length;
-
-  return {
-    gid: row.gid,
-    start: row.start,
-    dest: row.dest,
-    stops: row.stops ? row.stops.split("|") : [],
-    route,                        // ← array for UI
-    departure_date: row.departure_date,
-    capacity: row.capacity,
-    preference: row.preference,
-    created_by: row.created_by,
-    driver: {
-      name: row.driver_name || null,
-      phone: row.driver_phone || null,
-      car_model: row.car_model || null,
-      car_number: row.car_number || null,
-    },
-    members,                      // includes year
-    seats_left,
-    mutual_friends,               // degrees for viewer→members (with labels)
-    mutual_count,                 // for "X mutual connections" badge
-    is_member:
-      viewer_uid != null &&
-      members.some((mm) => Number(mm.uid) === Number(viewer_uid)),
-  };
+  for (const r of rows) {
+    const degree = Number(r.degree);
+    const via = (r.path || []).slice(1, -1).map((id) => ({
+      uid: Number(id),
+      name: nameById.get(Number(id)) || `User #${id}`,
+    }));
+    const chain = via.map((v) => v.name).join(" → ");
+    links.set(Number(r.uid), {
+      uid: r.uid,
+      name: r.name,
+      degree,
+      degree_label: ["", "1st", "2nd", "3rd"][degree] || "3rd",
+      via, // [] for 1st, [A] for 2nd, [A, B] for 3rd
+      degree_desc:
+        degree === 1 ? "Your connection" :
+        degree === 2 ? `Connection of ${chain}` :
+                       `Connected via ${chain}`,
+    });
+  }
+  return links;
 }
 
-// Helper SQL to compute positions of start/dest in route (for search ordering)
-const posSql = `
-SELECT 
-  array_position( 
-    ARRAY[lower(g.start)] 
-    || (CASE WHEN g.stops IS NULL OR g.stops='' THEN ARRAY[]::text[] ELSE regexp_split_to_array(lower(g.stops), '\\|') END)
-    || ARRAY[lower(g.dest)], lower($2)
-  ) AS pos_start,
-  array_position( 
-    ARRAY[lower(g.start)] 
-    || (CASE WHEN g.stops IS NULL OR g.stops='' THEN ARRAY[]::text[] ELSE regexp_split_to_array(lower(g.stops), '\\|') END)
-    || ARRAY[lower(g.dest)], lower($3)
-  ) AS pos_dest
-FROM groups g
-WHERE g.gid = $1
-`;
+// Format many rides at once. The number of queries stays the same (at most 3)
+// however many rides there are.
+async function formatGroups(rows, viewer_uid = null) {
+  if (!rows.length) return [];
+  const viewer = viewer_uid == null ? null : Number(viewer_uid);
+
+  const m = await pool.query(
+    `SELECT gm.gid, gm.uid, u.name, u.gender, u.year
+     FROM group_members gm
+     LEFT JOIN users u ON u.uid = gm.uid
+     WHERE gm.gid = ANY($1::int[])
+     ORDER BY gm.gid, gm.uid`,
+    [rows.map((r) => r.gid)]
+  );
+  const membersByGid = new Map();
+  for (const { gid, ...person } of m.rows) {
+    if (!membersByGid.has(gid)) membersByGid.set(gid, []);
+    membersByGid.get(gid).push(person);
+  }
+  const others = [...new Set(m.rows.map((r) => Number(r.uid)))].filter((u) => u !== viewer);
+  const links = await connectionsTo(viewer, others);
+
+  return rows.map((row) => {
+    const members = membersByGid.get(row.gid) || [];
+    const is_member = viewer != null && members.some((p) => Number(p.uid) === viewer);
+    const inRide = is_member || (viewer != null && Number(row.created_by) === viewer);
+    const mutual_friends = members
+      .map((p) => links.get(Number(p.uid)))
+      .filter(Boolean)
+      .sort((x, y) => x.degree - y.degree || String(x.name).localeCompare(String(y.name)));
+    return {
+      gid: row.gid,
+      start: row.start,
+      dest: row.dest,
+      stops: row.stops ? row.stops.split("|") : [],
+      route: routeOf(row), // ← array for UI
+      departure_date: row.departure_date,
+      capacity: row.capacity,
+      preference: row.preference,
+      created_by: row.created_by,
+      driver: {
+        name: row.driver_name || null,
+        phone: inRide ? row.driver_phone || null : null, // only for people in the ride
+        car_model: row.car_model || null,
+        car_number: row.car_number || null,
+      },
+      members, // includes year
+      seats_left: Math.max(0, (row.capacity || 0) - members.length),
+      mutual_friends, // degrees for viewer→members (with labels)
+      mutual_count: mutual_friends.length, // for "X mutual connections" badge
+      is_member,
+    };
+  });
+}
+async function formatGroupByRow(row, viewer_uid = null) {
+  return (await formatGroups([row], viewer_uid))[0];
+}
+
+async function genderOf(uid) {
+  const r = await pool.query(`SELECT gender FROM users WHERE uid=$1`, [uid]);
+  return String(r.rows[0]?.gender || "").toUpperCase();
+}
+
+// "Day" searches mean a calendar day in India, whatever timezone the server runs in
+const IST_MS = 5.5 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+function istDayStart(d) {
+  return Math.floor((d.getTime() + IST_MS) / DAY_MS) * DAY_MS - IST_MS;
+}
 
 // -------------------- Routes --------------------
 
@@ -481,7 +491,7 @@ app.post("/login", authLimiter, loginFailLimiter, async (req, res) => {
   }
 });
 
-app.post("/token/refresh", authLimiter, async (req, res) => {
+app.post("/token/refresh", refreshLimiter, async (req, res) => {
   try {
     const { refreshToken } = req.body || {};
     if (!refreshToken) return respondError(res, 400, "refreshToken required");
@@ -700,7 +710,11 @@ app.post("/create-trip", requireAuth, async (req, res) => {
 
     const capacity   = safeInt(raw.capacity, 4);
     const preference = raw.preference ? String(raw.preference).toUpperCase() : "ALL";
-    const departure  = raw.departure || null;
+    const departure  = raw.departure ? new Date(raw.departure) : null;
+    if (departure && isNaN(departure.getTime()))
+      return respondError(res, 400, "choose a valid date and time");
+    if (departure && departure.getTime() < Date.now())
+      return respondError(res, 400, "choose a departure time that hasn't passed");
     const auto_join_creator = raw.auto_join_creator === false ? false : true;
     const driver_name  = cleanText(raw.driver_name);
     const driver_phone = cleanText(raw.driver_phone, 20);
@@ -770,6 +784,14 @@ app.get("/groups/:gid", requireAuth, async (req, res) => {
     if (r.rowCount === 0) return respondError(res, 404, "group not found");
 
     const group = await formatGroupByRow(r.rows[0], req.user.uid);
+    // Women-only rides look "not found" to anyone else who isn't already in them
+    if (
+      String(group.preference).toUpperCase() === "FEMALE_ONLY" &&
+      !group.is_member &&
+      Number(group.created_by) !== Number(req.user.uid) &&
+      (await genderOf(req.user.uid)) !== "F"
+    )
+      return respondError(res, 404, "group not found");
     return ok(res, { group });
   } catch (e) {
     console.error("/groups/:gid error:", e);
@@ -777,126 +799,57 @@ app.get("/groups/:gid", requireAuth, async (req, res) => {
   }
 });
 
-// Search Groups (FemaleOnly privacy + day / ±window)
-app.post("/search-groups", async (req, res) => {
+// Search rides. Upcoming only, unless a departure time is given.
+// Women-only rides are shown only to women.
+app.post("/search-groups", requireAuth, async (req, res) => {
   try {
-    const viewer = readUser(req);
-    // A token was sent but is expired/invalid: tell the app so it can renew it,
-    // instead of silently treating the student as logged out (which would hide
-    // connection badges and show female-only rides to everyone).
-    if (!viewer && /^Bearer\s+\S+/i.test(req.headers.authorization || ""))
-      return respondError(res, 401, "invalid or expired token");
-    const viewer_uid = viewer?.uid || null;
+    const viewer_uid = req.user.uid;
+    const { start, dest, preference, max_size, departure, scope, time_window_mins } = req.body || {};
+    const startTerm = normalizeCityName(start)?.toLowerCase() || null;
+    const destTerm = normalizeCityName(dest)?.toLowerCase() || null;
 
-    const {
-      start: startTermRaw,
-      dest: destTermRaw,
-      preference,
-      max_size,
-      departure, // ISO string
-      scope: scopeRaw, // "day" | ""
-      time_window_mins,
-    } = req.body || {};
-
-    const startTerm = startTermRaw ? normalizeCityName(startTermRaw) : null;
-    const destTerm = destTermRaw ? normalizeCityName(destTermRaw) : null;
-
-    let desiredDeparture = null;
-    if (departure) {
-      const d = new Date(departure);
-      if (!isNaN(d.getTime())) desiredDeparture = d;
-    }
-
-    const scope = String(scopeRaw || "").toLowerCase(); // "day" | ""
-    const clientWin = parseInt(time_window_mins, 10);
-    const WINDOW_MINS =
-      Number.isFinite(clientWin) && clientWin > 0 ? clientWin : 60;
-
-    // pull broad candidates first
-    const pref = preference ? String(preference).toUpperCase() : null;
-    let baseSql = `SELECT * FROM groups`;
     const where = [];
     const params = [];
+    const add = (sql, value) => { params.push(value); where.push(sql.replace("?", `$${params.length}`)); };
 
-    if (pref && validatePreference(pref)) {
-      where.push(`preference = $${params.length + 1}`);
-      params.push(pref);
-    }
-    if (safeInt(max_size, null)) {
-      where.push(`capacity >= $${params.length + 1}`);
-      params.push(safeInt(max_size, 1));
-    }
-    if (where.length) baseSql += ` WHERE ` + where.join(" AND ");
-    baseSql += ` ORDER BY departure_date NULLS LAST, gid DESC LIMIT 500`;
+    const pref = preference ? String(preference).toUpperCase() : null;
+    if (pref && validatePreference(pref)) add("preference = ?", pref);
+    if (safeInt(max_size, null)) add("capacity >= ?", safeInt(max_size, 1));
+    if ((await genderOf(viewer_uid)) !== "F") where.push("COALESCE(preference, 'ALL') <> 'FEMALE_ONLY'");
 
-    const gRes = await pool.query(baseSql, params);
-    let candidates = gRes.rows || [];
-
-    // FemaleOnly: hide for male viewers
-    let viewerGender = null;
-    if (viewer_uid) {
-      const ug = await pool.query(`SELECT gender FROM users WHERE uid=$1`, [
-        viewer_uid,
-      ]);
-      viewerGender = (ug.rows[0]?.gender || "").toUpperCase();
-    }
-    if (viewerGender === "M") {
-      candidates = candidates.filter(
-        (g) => String(g.preference).toUpperCase() !== "FEMALE_ONLY"
-      );
-    }
-
-    // route/time filter
-    const filtered = [];
-    const windowMs = WINDOW_MINS * 60 * 1000;
-
-    for (const g of candidates) {
-      // route order: ensure start before dest when both provided
-      if (startTerm || destTerm) {
-        const pos = await pool.query(posSql, [
-          g.gid,
-          startTerm || "",
-          destTerm || "",
-        ]);
-        const r = pos.rows?.[0] || {};
-        const posStart = r.pos_start;
-        const posDest = r.pos_dest;
-
-        let okMatch = false;
-        if (startTerm && destTerm)
-          okMatch = posStart !== null && posDest !== null && posStart < posDest;
-        else if (startTerm) okMatch = posStart !== null;
-        else if (destTerm) okMatch = posDest !== null;
-        if (!okMatch) continue;
+    const wanted = departure ? new Date(departure) : null;
+    if (wanted && !isNaN(wanted.getTime())) {
+      let from, to;
+      if (String(scope || "").toLowerCase() === "day") {
+        from = istDayStart(wanted);
+        to = from + DAY_MS - 1;
+      } else {
+        const mins = parseInt(time_window_mins, 10);
+        const windowMs = (mins > 0 ? Math.min(mins, 7 * 24 * 60) : 60) * 60 * 1000;
+        from = wanted.getTime() - windowMs;
+        to = wanted.getTime() + windowMs;
       }
-
-      // time logic
-      if (desiredDeparture) {
-        if (!g.departure_date) continue;
-        const depMs = new Date(g.departure_date).getTime();
-
-        if (scope === "day") {
-          const d0 = new Date(desiredDeparture);
-          const dayStart = new Date(
-            d0.getFullYear(),
-            d0.getMonth(),
-            d0.getDate()
-          ).getTime();
-          const dayEnd = dayStart + 24 * 60 * 60 * 1000 - 1;
-          if (depMs < dayStart || depMs > dayEnd) continue;
-        } else {
-          const want = desiredDeparture.getTime();
-          if (depMs < want - windowMs || depMs > want + windowMs) continue;
-        }
-      }
-
-      filtered.push(g);
+      add("departure_date >= ?", new Date(from));
+      add("departure_date <= ?", new Date(to));
+    } else {
+      where.push("(departure_date IS NULL OR departure_date >= now())");
     }
 
-    const formatted = await Promise.all(
-      filtered.map((g) => formatGroupByRow(g, viewer_uid))
+    // The start must come before the destination along the route (stops count)
+    const route = `(ARRAY[lower(start)] || COALESCE(string_to_array(NULLIF(lower(stops), ''), '|'), '{}') || ARRAY[lower(dest)])`;
+    if (startTerm) add(`array_position(${route}, ?) IS NOT NULL`, startTerm);
+    if (destTerm) add(`array_position(${route}, ?) IS NOT NULL`, destTerm);
+    if (startTerm && destTerm) {
+      params.push(startTerm, destTerm);
+      where.push(`array_position(${route}, $${params.length - 1}) < array_position(${route}, $${params.length})`);
+    }
+
+    const r = await pool.query(
+      `SELECT * FROM groups WHERE ${where.join(" AND ")}
+       ORDER BY departure_date NULLS LAST, gid DESC LIMIT 500`,
+      params
     );
-    return ok(res, { groups: formatted });
+    return ok(res, { groups: await formatGroups(r.rows, viewer_uid) });
   } catch (e) {
     console.error("/search-groups error:", e);
     return respondError(res, 500, "internal server error");
@@ -914,7 +867,7 @@ app.post("/join-group", requireAuth, async (req, res) => {
     await client.query("BEGIN");
 
     const gq = await client.query(
-      `SELECT gid, capacity, preference, created_by 
+      `SELECT gid, capacity, preference, created_by, departure_date 
        FROM groups 
        WHERE gid = $1 FOR UPDATE`,
       [gidInt]
@@ -924,21 +877,27 @@ app.post("/join-group", requireAuth, async (req, res) => {
       return respondError(res, 404, "group not found");
     }
 
+    const leaves = gq.rows[0].departure_date;
+    if (leaves && new Date(leaves).getTime() < Date.now()) {
+      await client.query("ROLLBACK");
+      return respondError(res, 400, "this ride has already left");
+    }
+
     // creator cannot join own group
     if (Number(gq.rows[0].created_by) === Number(uid)) {
       await client.query("ROLLBACK");
-      return respondError(res, 400, "creator cannot join own group");
+      return respondError(res, 400, "this is your own ride, so you're already in it");
     }
 
-    // FemaleOnly: block Male from joining
+    // FemaleOnly: only women can join
     const pref = String(gq.rows[0].preference || "ALL").toUpperCase();
     if (pref === "FEMALE_ONLY") {
       const ug = await client.query(`SELECT gender FROM users WHERE uid=$1`, [
         uid,
       ]);
-      if ((ug.rows[0]?.gender || "").toUpperCase() === "M") {
+      if ((ug.rows[0]?.gender || "").toUpperCase() !== "F") {
         await client.query("ROLLBACK");
-        return respondError(res, 403, "female-only group");
+        return respondError(res, 403, "this ride is for women only");
       }
     }
 
@@ -960,7 +919,7 @@ app.post("/join-group", requireAuth, async (req, res) => {
     );
     if (already.rowCount > 0) {
       await client.query("ROLLBACK");
-      return respondError(res, 400, "already a member");
+      return respondError(res, 400, "you've already joined this ride");
     }
 
     await client.query(
@@ -1003,7 +962,7 @@ app.post("/leave-group", requireAuth, async (req, res) => {
     }
     if (Number(gq.rows[0].created_by) === Number(uid)) {
       await client.query("ROLLBACK");
-      return respondError(res, 400, "creator must delete group");
+      return respondError(res, 400, "you're offering this ride, so delete it instead of leaving");
     }
 
     // if not a member, idempotent success
@@ -1059,7 +1018,7 @@ app.delete("/groups/:gid", requireAuth, async (req, res) => {
     }
     if (Number(gq.rows[0].created_by) !== Number(uid)) {
       await client.query("ROLLBACK");
-      return respondError(res, 403, "only creator can delete");
+      return respondError(res, 403, "only the person offering this ride can delete it");
     }
 
     await client.query(`DELETE FROM group_members WHERE gid=$1`, [gid]);
@@ -1086,9 +1045,7 @@ app.get("/my-rides", requireAuth, async (req, res) => {
       `SELECT * FROM groups WHERE created_by=$1 ORDER BY departure_date NULLS LAST, gid DESC`,
       [uid]
     );
-    const created = await Promise.all(
-      createdRes.rows.map((g) => formatGroupByRow(g, uid))
-    );
+    const created = await formatGroups(createdRes.rows, uid);
 
     // joined groups
     const joinedGidsRes = await pool.query(
@@ -1102,7 +1059,7 @@ app.get("/my-rides", requireAuth, async (req, res) => {
         `SELECT * FROM groups WHERE gid = ANY($1::int[]) ORDER BY departure_date NULLS LAST, gid DESC`,
         [joinedGids]
       );
-      joined = await Promise.all(jRes.rows.map((g) => formatGroupByRow(g, uid)));
+      joined = await formatGroups(jRes.rows, uid);
     }
 
     const now = Date.now();

@@ -1,165 +1,84 @@
 import React, { useEffect, useState } from "react";
-import { NavigationContainer } from "@react-navigation/native";
+import { DefaultTheme, NavigationContainer, createNavigationContainerRef } from "@react-navigation/native";
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import { createBottomTabNavigator } from "@react-navigation/bottom-tabs";
-import { Ionicons } from "@expo/vector-icons";
+import { SafeAreaProvider } from "react-native-safe-area-context";
+import { StatusBar } from "expo-status-bar";
 import * as SplashScreen from "expo-splash-screen";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { useFonts } from "expo-font";
+import { Ionicons } from "@expo/vector-icons";
+import { Anton_400Regular } from "@expo-google-fonts/anton/400Regular";
+import { RedHatDisplay_300Light } from "@expo-google-fonts/red-hat-display/300Light";
+import { RedHatDisplay_500Medium } from "@expo-google-fonts/red-hat-display/500Medium";
+import { RedHatDisplay_700Bold } from "@expo-google-fonts/red-hat-display/700Bold";
+import { RedHatText_400Regular } from "@expo-google-fonts/red-hat-text/400Regular";
+import { RedHatText_500Medium } from "@expo-google-fonts/red-hat-text/500Medium";
+import { RedHatText_600SemiBold } from "@expo-google-fonts/red-hat-text/600SemiBold";
 
+import { FeedbackHost, toast } from "./components/Feedback";
+import TabBar from "./components/TabBar";
+import { useWide } from "./components/ui";
+import { setSessionExpiredHandler } from "./lib/api";
 import LoginScreen from "./screens/LoginScreen";
 import ProfileScreen from "./screens/ProfileScreen";
 import CreateTripScreen from "./screens/CreateTripScreen";
 import GroupsScreen from "./screens/GroupsScreen";
 import GroupDetailsScreen from "./screens/GroupDetailsScreen";
+import { C } from "./theme";
 
-// ✅ FINAL CLEAN BACKEND URL LOGIC
-// 1) Vercel/Expo deploy → uses EXPO_PUBLIC_BACKEND_BASE
-// 2) Local/Dev → uses Render backend URL
-export const BACKEND_BASE =
-  (
-    process.env.EXPO_PUBLIC_BACKEND_BASE ||
-    "https://ucs503p-202526odd-teamkhabu.onrender.com"
-  ).replace(/\/+$/, "");
+SplashScreen.preventAutoHideAsync().catch(() => {});
 
-if (__DEV__) {
-  console.log("✅ BACKEND_BASE =", BACKEND_BASE);
-}
-
-// ---------- Session renewal ----------
-// Access tokens last 15 minutes. When an API call comes back 401, swap the
-// stored refresh token for a new access token once and retry the call, so
-// students aren't logged out mid-use. If renewal fails, the session is cleared
-// and the screen's normal "session expired" handling takes over.
-const rawFetch = global.fetch.bind(global);
-let renewing = null;
-
-async function renewAccessToken() {
-  const refreshToken = await AsyncStorage.getItem("refreshToken");
-  if (!refreshToken) return null;
-  try {
-    const r = await rawFetch(`${BACKEND_BASE}/token/refresh`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ refreshToken }),
-    });
-    const d = await r.json().catch(() => ({}));
-    if (r.ok && d?.ok && d.accessToken) {
-      await AsyncStorage.setItem("accessToken", d.accessToken);
-      return d.accessToken;
-    }
-    if (r.status === 401) await AsyncStorage.multiRemove(["user", "accessToken", "refreshToken"]);
-  } catch {}
-  return null;
-}
-
-global.fetch = async (input, init = {}) => {
-  const res = await rawFetch(input, init);
-  const url = typeof input === "string" ? input : input?.url || "";
-  if (res.status !== 401 || !url.startsWith(BACKEND_BASE)) return res;
-  if (/\/(login|register|token\/refresh|logout)(\?|$)/.test(url)) return res;
-
-  const headers = { ...(init.headers || {}) };
-  const authKey = Object.keys(headers).find((k) => k.toLowerCase() === "authorization");
-  if (!authKey) return res;
-
-  renewing = renewing || renewAccessToken().finally(() => { renewing = null; });
-  const fresh = await renewing;
-  if (!fresh) return res;
-  headers[authKey] = `Bearer ${fresh}`;
-  return rawFetch(input, { ...init, headers });
-};
-
+const nav = createNavigationContainerRef();
 const Stack = createNativeStackNavigator();
 const Tab = createBottomTabNavigator();
+const theme = { ...DefaultTheme, colors: { ...DefaultTheme.colors, background: C.paper, primary: C.green } };
 
-// ---------- Bottom Tabs ----------
 function MainTabs() {
+  const wide = useWide();
   return (
-    <Tab.Navigator
-      screenOptions={{
-        headerShown: false,
-        tabBarActiveTintColor: "blue",
-        tabBarInactiveTintColor: "gray",
-      }}
-    >
-      <Tab.Screen
-        name="Groups"
-        component={GroupsScreen}
-        options={{
-          tabBarIcon: ({ color, size }) => (
-            <Ionicons name="people" size={size} color={color} />
-          ),
-        }}
-      />
-
-      <Tab.Screen
-        name="CreateTrip"
-        component={CreateTripScreen}
-        options={{
-          title: "Create Trip",
-          tabBarIcon: ({ color, size }) => (
-            <Ionicons name="add-circle" size={size} color={color} />
-          ),
-        }}
-      />
-
-      <Tab.Screen
-        name="Profile"
-        component={ProfileScreen}
-        options={{
-          tabBarIcon: ({ color, size }) => (
-            <Ionicons name="person-circle" size={size} color={color} />
-          ),
-        }}
-      />
+    <Tab.Navigator tabBar={(p) => <TabBar {...p} />} screenOptions={{ headerShown: false, tabBarPosition: wide ? "top" : "bottom" }}>
+      <Tab.Screen name="Groups" component={GroupsScreen} options={{ title: "Find a ride" }} />
+      <Tab.Screen name="CreateTrip" component={CreateTripScreen} options={{ title: "Offer a ride" }} />
+      <Tab.Screen name="Profile" component={ProfileScreen} options={{ title: "You" }} />
     </Tab.Navigator>
   );
 }
 
-// ---------- App Root ----------
 export default function App() {
-  const [ready, setReady] = useState(false);
-  const [initialRoute, setInitialRoute] = useState("Login");
+  const [initialRoute, setInitialRoute] = useState(null);
+  const [fontsLoaded, fontError] = useFonts({
+    ...Ionicons.font, Anton_400Regular, RedHatDisplay_300Light, RedHatDisplay_500Medium, RedHatDisplay_700Bold,
+    RedHatText_400Regular, RedHatText_500Medium, RedHatText_600SemiBold,
+  });
+  const ready = initialRoute && (fontsLoaded || fontError);
 
   useEffect(() => {
-    const prepare = async () => {
-      await SplashScreen.preventAutoHideAsync();
-      // Skip the login screen if a session is already saved
-      try {
-        const [user, refreshToken] = await Promise.all([
-          AsyncStorage.getItem("user"),
-          AsyncStorage.getItem("refreshToken"),
-        ]);
-        if (user && refreshToken) setInitialRoute("Main");
-      } catch {}
-      setReady(true);
-      await SplashScreen.hideAsync();
-    };
-    prepare();
+    // Skip the login screen if a session is already saved
+    Promise.all([AsyncStorage.getItem("user"), AsyncStorage.getItem("refreshToken")])
+      .then(([user, token]) => setInitialRoute(user && token ? "Main" : "Login"))
+      .catch(() => setInitialRoute("Login"));
+    setSessionExpiredHandler(() => {
+      if (!nav.isReady() || nav.getCurrentRoute()?.name === "Login") return;
+      nav.reset({ index: 0, routes: [{ name: "Login" }] });
+      toast("You've been logged out. Log in again to continue.", "error");
+    });
   }, []);
 
+  useEffect(() => { if (ready) SplashScreen.hideAsync().catch(() => {}); }, [ready]);
   if (!ready) return null;
 
   return (
-    <NavigationContainer>
-      <Stack.Navigator initialRouteName={initialRoute} screenOptions={{ headerShown: false }}>
-        
-        {/* Login First */}
-        <Stack.Screen name="Login" component={LoginScreen} />
-
-        {/* Tabs after login */}
-        <Stack.Screen name="Main" component={MainTabs} />
-
-        {/* Group Details */}
-        <Stack.Screen
-          name="GroupDetails"
-          component={GroupDetailsScreen}
-          options={{
-            headerShown: true,
-            title: "Group Details",
-          }}
-        />
-      </Stack.Navigator>
-    </NavigationContainer>
+    <SafeAreaProvider>
+      <StatusBar style="light" />
+      <NavigationContainer ref={nav} theme={theme} documentTitle={{ formatter: (o) => (o?.title ? `${o.title} | RideShare` : "RideShare") }}>
+        <Stack.Navigator initialRouteName={initialRoute} screenOptions={{ headerShown: false }}>
+          <Stack.Screen name="Login" component={LoginScreen} options={{ title: "Log in" }} />
+          <Stack.Screen name="Main" component={MainTabs} />
+          <Stack.Screen name="GroupDetails" component={GroupDetailsScreen} options={{ title: "Ride" }} />
+        </Stack.Navigator>
+      </NavigationContainer>
+      <FeedbackHost />
+    </SafeAreaProvider>
   );
 }

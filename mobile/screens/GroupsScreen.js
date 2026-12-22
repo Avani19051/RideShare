@@ -1,293 +1,191 @@
-import React, { useState, useCallback, useEffect, useRef } from "react";
-import {
-  View, Text, TextInput, TouchableOpacity, FlatList,
-  ActivityIndicator, StyleSheet, Alert, Platform, Switch
-} from "react-native";
-import { Ionicons } from "@expo/vector-icons";
-import DateTimePickerModal from "react-native-modal-datetime-picker";
-import MapBackdrop from "../components/MapBackdrop";
-import { BACKEND_BASE } from "../App";
-import AsyncStorage from "@react-native-async-storage/async-storage";
+import React, { useCallback, useMemo, useRef, useState } from "react";
+import { RefreshControl, ScrollView, View } from "react-native";
+import Animated, { useAnimatedStyle, useSharedValue, withSpring } from "react-native-reanimated";
+import { useFocusEffect } from "@react-navigation/native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { api, friendlyError, getUser } from "../lib/api";
+import { TIMES, addDays, dayLabel, firstName, isWomenOnly, plural, sameDay, skyFor, toDate } from "../lib/format";
+import CityField from "../components/CityPicker";
+import DateField from "../components/DateField";
+import Page, { useContentWidth } from "../components/Page";
+import { RideGrid } from "../components/RideCard";
+import Scene from "../components/Scene";
+import Stage, { HAS_3D } from "../components/Stage";
+import { Button, Chip, Empty, IconButton, Stepper, T, useWide } from "../components/ui";
+import { C, F, R } from "../theme";
 
-async function safeFetch(url, opts = {}) {
-  try { const resp = await fetch(url, opts); let data; try{ data = await resp.json(); }catch{ data = { ok: resp.ok, error:"Invalid JSON from server" }; } return { resp, data };
-  } catch(e){ return { resp:null, data:{ ok:false, error:e.message || "Network error" } }; }
-}
-function pad(n){ return String(n).padStart(2,"0"); }
-function toLocalDatetimeValue(d){ return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`; }
+const has = (route, city) => route.findIndex((c) => c.toLowerCase() === city.toLowerCase());
+const known = (g) => g.mutual_count || 0;
 
-export default function GroupsScreen({ route, navigation }) {
-  const routeUser = route?.params?.user;
-  const [user, setUser] = useState(routeUser);
-  const [groups, setGroups] = useState([]);
+export default function GroupsScreen({ navigation }) {
+  const wide = useWide();
+  const width = useContentWidth();
+  const insets = useSafeAreaInsets();
+  const [user, setUser] = useState(null);
+  const [rides, setRides] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [flat, setFlat] = useState(!HAS_3D);
+  const [limit, setLimit] = useState(12);
 
-  const [start, setStart] = useState("");
-  const [dest, setDest] = useState("");
-  const [preference, setPreference] = useState("ALL");
-  const [groupSize, setGroupSize] = useState("1");
-  const [date, setDate] = useState(new Date());
-  const [showPicker, setShowPicker] = useState(false);
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [day, setDay] = useState(null);          // null = any day
+  const [pickDay, setPickDay] = useState(false);
+  const [time, setTime] = useState("any");
+  const [seats, setSeats] = useState(0);         // 0 = any
+  const [women, setWomen] = useState(false);
+  const [people, setPeople] = useState(false);
 
-  const [showWebPicker, setShowWebPicker] = useState(false);
-  const [webValue, setWebValue] = useState(toLocalDatetimeValue(new Date()));
+  const [more, setMore] = useState(false);       // phones tuck the extra filters away
 
-  const [wholeDay, setWholeDay] = useState(true);
-  const [windowMins, setWindowMins] = useState("60");
-  const [onlyMutuals, setOnlyMutuals] = useState(false);
-  const [showingAll, setShowingAll] = useState(false); // true = "Show all rides" list
-
-  const isMounted = useRef(true);
-  useEffect(()=>()=>{ isMounted.current=false; },[]);
-  useEffect(()=>{ (async()=>{ if(!user){ try{ const raw=await AsyncStorage.getItem("user"); if(raw && isMounted.current) setUser(JSON.parse(raw)); }catch{} } })(); },[]);
-
-  const canSearch = start.trim()!=="" && dest.trim()!=="";
-
-  const loadRecommendations = useCallback(async ()=>{
-    if(!canSearch){ Alert.alert("Enter route","Please fill both From and To before searching."); return; }
+  const alive = useRef(true);
+  const load = useCallback(async () => {
     setLoading(true);
-    const token = await AsyncStorage.getItem("accessToken");
-    if(!token){ setLoading(false); Alert.alert("Login required","Please login to search and see mutual connections."); navigation.reset({ index:0, routes:[{ name:"Login" }]} ); return; }
-    try{
-      const headers = { "Content-Type":"application/json", Authorization:`Bearer ${token}` };
-      const payload = {
-        start: start.trim(),
-        dest: dest.trim(),
-        preference: preference || "ALL",
-        max_size: parseInt(groupSize || "1",10),
-        departure: date ? date.toISOString() : null,
-        scope: wholeDay ? "day" : "",
-        time_window_mins: wholeDay ? null : (parseInt(windowMins||"60",10) || 60),
-      };
-      const { resp, data } = await safeFetch(`${BACKEND_BASE.replace(/\/+$/,"")}/search-groups`, { method:"POST", headers, body: JSON.stringify(payload) });
-      if(!resp || !resp.ok || !data?.ok){
-        setGroups([]);
-        if(data?.error){
-          if(String(data.error).toLowerCase().includes("token")){
-            Alert.alert("Session expired","Please login again.");
-            await AsyncStorage.multiRemove(["user","accessToken","refreshToken"]);
-            navigation.reset({ index:0, routes:[{ name:"Login" }]} );
-            return;
-          }
-          Alert.alert("Search error", data.error);
-        }
-      }else{
-        setShowingAll(false);
-        const list = Array.isArray(data.groups) ? data.groups : [];
-        const filtered = onlyMutuals ? list.filter(g => (g.mutual_count||g.mutual_friends?.length||0)>0) : list;
-        filtered.sort((a,b)=>(b.mutual_count||b.mutual_friends?.length||0)-(a.mutual_count||a.mutual_friends?.length||0) || (b.seats_left||0)-(a.seats_left||0));
-        setGroups(filtered);
-      }
-    }catch(err){
-      console.error("search-groups error:", err);
-      setGroups([]); Alert.alert("Network error","Could not reach server");
-    }finally{ setLoading(false); }
-  }, [start,dest,preference,groupSize,date,wholeDay,windowMins,onlyMutuals,canSearch,navigation]);
+    const r = await api("/search-groups", { method: "POST", body: {} });
+    if (!alive.current || r.expired) return;
+    setLoading(false);
+    if (!r.ok) return setError(friendlyError(r));
+    setError("");
+    const now = Date.now();
+    setRides((r.data.groups || [])
+      .filter((g) => !g.departure_date || toDate(g.departure_date) >= now)
+      .sort((a, b) => new Date(a.departure_date || 0) - new Date(b.departure_date || 0)));
+  }, []);
+  useFocusEffect(useCallback(() => {
+    alive.current = true;
+    getUser().then(setUser);
+    load();
+    return () => { alive.current = false; };
+  }, [load]));
 
-  // Show every upcoming ride, ignoring route / date / seat filters
-  const loadAllRides = useCallback(async ()=>{
-    setLoading(true);
-    const token = await AsyncStorage.getItem("accessToken");
-    if(!token){ setLoading(false); Alert.alert("Login required","Please login to see rides."); navigation.reset({ index:0, routes:[{ name:"Login" }]} ); return; }
-    try{
-      const { resp, data } = await safeFetch(`${BACKEND_BASE.replace(/\/+$/,"")}/search-groups`, {
-        method:"POST",
-        headers:{ "Content-Type":"application/json", Authorization:`Bearer ${token}` },
-        body: JSON.stringify({}),
-      });
-      if(!resp || !resp.ok || !data?.ok){
-        setGroups([]);
-        if(data?.error && String(data.error).toLowerCase().includes("token")){
-          Alert.alert("Session expired","Please login again.");
-          await AsyncStorage.multiRemove(["user","accessToken","refreshToken"]);
-          navigation.reset({ index:0, routes:[{ name:"Login" }]} );
-          return;
-        }
-        if(data?.error) Alert.alert("Error", data.error);
-        return;
-      }
-      const now = Date.now();
-      const list = (Array.isArray(data.groups) ? data.groups : [])
-        .filter(g => !g.departure_date || new Date(g.departure_date).getTime() >= now)
-        .sort((a,b)=> new Date(a.departure_date||0) - new Date(b.departure_date||0));
-      setShowingAll(true);
-      setGroups(list);
-    }catch(err){
-      setGroups([]); Alert.alert("Network error","Could not reach server");
-    }finally{ setLoading(false); }
-  }, [navigation]);
+  const popular = useMemo(() => {
+    const n = {};
+    (rides || []).forEach((g) => [g.start, g.dest].forEach((c) => { if (c) n[c] = (n[c] || 0) + 1; }));
+    return Object.keys(n).sort((a, b) => n[b] - n[a]).slice(0, 6);
+  }, [rides]);
 
-  const formatWhen = (iso)=>{
-    if(!iso) return null; const d = new Date(iso); if(isNaN(d.getTime())) return null;
-    return `${d.toLocaleDateString([], { weekday:"short", day:"2-digit", month:"short" })} • ${d.toLocaleTimeString([], { hour:"2-digit", minute:"2-digit" })}`;
-  };
+  const found = useMemo(() => {
+    const slot = TIMES.find((t) => t.key === time);
+    const list = (rides || []).filter((g) => {
+      const route = g.route || [];
+      const a = from ? has(route, from) : 0, b = to ? has(route, to) : route.length;
+      if (a < 0 || b < 0 || a >= b) return false;
+      const d = toDate(g.departure_date);
+      if (day && (!d || !sameDay(d, day))) return false;
+      if (time !== "any" && (!d || !slot.test(d.getHours()))) return false;
+      if (seats && g.seats_left < seats) return false;
+      if (women && !isWomenOnly(g)) return false;
+      if (people && !known(g)) return false;
+      return true;
+    });
+    // On a chosen route, rides with people you know come first, then the emptiest
+    if (from || to) list.sort((x, y) => known(y) - known(x) || y.seats_left - x.seats_left);
+    return list;
+  }, [rides, from, to, day, time, seats, women, people]);
 
-  function handleBack(){ navigation.goBack(); }
+  const shown = found.slice(0, limit);
+  const sections = useMemo(() => {
+    if (from || to) return [{ title: null, rides: shown }];
+    const out = [];
+    shown.forEach((g) => {
+      const title = dayLabel(g.departure_date);
+      if (out[out.length - 1]?.title === title) out[out.length - 1].rides.push(g); else out.push({ title, rides: [g] });
+    });
+    return out;
+  }, [shown, from, to]);
 
-  // date picker (web/native)
-  function openDatePicker(){
-    if(Platform.OS==="web"){ setWebValue(toLocalDatetimeValue(date)); setShowWebPicker(true); return; }
-    if(isMounted.current) setShowPicker(true);
-  }
-  function onPickerConfirm(d){ try{ if(!isMounted.current) return; setShowPicker(false); if(d instanceof Date && !isNaN(d.getTime())) setDate(d);}catch{ try{ setShowPicker(false);}catch{} } }
-  function onPickerCancel(){ try{ if(isMounted.current) setShowPicker(false);}catch{} }
+  const labels = useMemo(() => [...new Set((rides || []).map((g) => `${g.start} to ${g.dest}`))].slice(0, wide ? 5 : 3), [rides, wide]);
+  const crew = useMemo(() => [{ id: "you", you: true }, { id: 2 }, { id: 3 }, { id: 4 }], []);
+  const filtered = !!(from || to || day || time !== "any" || seats || women || people);
+  const extra = [time !== "any", seats, women, people].filter(Boolean).length;
+  function clear() { setFrom(""); setTo(""); setDay(null); setPickDay(false); setTime("any"); setSeats(0); setWomen(false); setPeople(false); }
 
-  function confirmWebPicker(){
-    if(!webValue){ setShowWebPicker(false); return; }
-    const d = new Date(webValue);
-    if(!isNaN(d.getTime())) setDate(d); else Alert.alert("Invalid date");
-    setShowWebPicker(false);
-  }
-  function cancelWebPicker(){ setShowWebPicker(false); }
+  const turn = useSharedValue(0);
+  const turned = useAnimatedStyle(() => ({ transform: [{ rotate: `${turn.value}deg` }] }));
+  function swap() { turn.value = withSpring(turn.value + 180, { damping: 13 }); setFrom(to); setTo(from); }
 
-  const renderItem = ({ item }) => {
-    const routeText = (item.route || []).join(" → ");
-    const mutualCount = item.mutual_count || (item.mutual_friends?.length || 0);
-    return (
-      <TouchableOpacity style={styles.card} onPress={()=>navigation.navigate("GroupDetails",{ group:item, user })}>
-        <Text style={styles.cardTitle}>{routeText}</Text>
-        {formatWhen(item.departure_date) && (
-          <Text style={[styles.small,{ marginTop:4 }]}>🕒 {formatWhen(item.departure_date)}</Text>
-        )}
-        {(item.driver?.name || item.driver?.car_model) && (
-          <Text style={[styles.small,{ marginTop:4 }]}>
-            🚗 {[item.driver?.car_model, item.driver?.car_number].filter(Boolean).join(" • ")}
-            {item.driver?.name ? `  —  Driver: ${item.driver.name}` : ""}
-          </Text>
-        )}
-        <View style={styles.row}>
-          <Text style={styles.small}>Seats left: {item.seats_left}</Text>
-          <View style={[styles.chip, { backgroundColor: item.preference==="FEMALE_ONLY" ? "#f8bbd0" : "#b3e5fc" }]}>
-            <Text style={styles.chipText}>{item.preference}</Text>
-          </View>
-        </View>
-        {mutualCount>0 && (
-          <View style={{ marginTop:6 }}>
-            <View style={styles.badge}><Text style={styles.badgeText}>{mutualCount} mutual {mutualCount>1?"connections":"connection"}</Text></View>
-            {(item.mutual_friends||[]).map(m=>(
-              <Text key={m.uid} style={{ marginTop:3, color:"#555" }}>
-                <Text style={{ fontWeight:"700", color: m.degree===1 ? "#1a73e8" : m.degree===2 ? "#7e57c2" : "#757575" }}>{m.degree_label||`deg ${m.degree}`}</Text>
-                {"  "}{m.name}
-                {m.via?.length ? <Text style={{ color:"#888" }}>{`  · via ${m.via.map(v=>v.name).join(" → ")}`}</Text> : null}
-              </Text>
-            ))}
-          </View>
-        )}
-      </TouchableOpacity>
-    );
-  };
+  const heroH = wide ? 380 : 270;
+  const hello = (
+    <Page style={{ paddingTop: (wide ? 52 : 26) + insets.top, pointerEvents: "none" }}>
+      <T heading style={{ fontFamily: F.poster, fontSize: wide ? 68 : 40, lineHeight: wide ? 80 : 48, color: "#fff", textTransform: "uppercase", maxWidth: 560 }}>
+        {user ? `Where to, ${firstName(user.name)}?` : "Where to?"}
+      </T>
+    </Page>
+  );
+  const today = new Date(), tomorrow = addDays(today, 1);
 
   return (
-    <View style={{ flex:1 }}>
-      <MapBackdrop blur={false} />
-      <View style={styles.sheet}>
-        <View style={{ flexDirection:"row", justifyContent:"space-between", alignItems:"center" }}>
-          <TouchableOpacity onPress={handleBack} style={{ padding:6 }}>
-            <Ionicons name="arrow-back" size={22} color="#333" />
-          </TouchableOpacity>
-          <Text style={styles.header}>Hi, {user?.name?.split(" ")[0] || "Student"} 👋</Text>
-          <View style={{ width:36 }} />
+    <ScrollView style={{ flex: 1, backgroundColor: "#fff" }} contentContainerStyle={{ paddingBottom: 56 }}
+      refreshControl={<RefreshControl refreshing={loading && !!rides} onRefresh={load} />}>
+      {flat ? <Scene sky={skyFor(new Date())} height={heroH} driving={loading} riders={4} jeepWidth={wide ? 210 : 140} jeepX={0.6}>{hello}</Scene> : (
+        <View style={{ height: heroH, backgroundColor: "#060913", overflow: "hidden" }}>
+          {hello}
+          <Stage mode="road" riders={crew} labels={labels} onFail={() => setFlat(true)} />
         </View>
+      )}
 
-        <View style={styles.inputRow}><Ionicons name="pin" color="#E53935" size={18} /><TextInput placeholder="From" style={styles.input} value={start} onChangeText={setStart}/></View>
-        <View style={styles.inputRow}><Ionicons name="flag" color="#E53935" size={18} /><TextInput placeholder="To" style={styles.input} value={dest} onChangeText={setDest}/></View>
-        <View style={styles.inputRow}><Ionicons name="people" color="#E53935" size={18} /><TextInput placeholder="Seats required" style={styles.input} keyboardType="number-pad" value={groupSize} onChangeText={setGroupSize}/></View>
-
-        <View style={styles.prefRow}>
-          <TouchableOpacity style={[styles.prefBtn, preference==="ALL" && styles.prefBtnActive]} onPress={()=>setPreference("ALL")}><Text style={preference==="ALL"?styles.prefTextActive:styles.prefText}>All</Text></TouchableOpacity>
-          <TouchableOpacity style={[styles.prefBtn, preference==="FEMALE_ONLY" && styles.prefBtnActive]} onPress={()=>setPreference("FEMALE_ONLY")}><Text style={preference==="FEMALE_ONLY"?styles.prefTextActive:styles.prefText}>Female Only</Text></TouchableOpacity>
-        </View>
-
-        <TouchableOpacity style={styles.dateBtn} onPress={openDatePicker}>
-          <Ionicons name="calendar" color="#fff" size={20} />
-          <Text style={styles.dateText}>{date.toDateString()} — {date.toLocaleTimeString([], { hour:"2-digit", minute:"2-digit" })}</Text>
-        </TouchableOpacity>
-
-        {/* Native picker */}
-        <DateTimePickerModal isVisible={showPicker} mode="datetime" date={date} onConfirm={onPickerConfirm} onCancel={onPickerCancel} />
-        {/* Web modal */}
-        {Platform.OS==="web" && showWebPicker && (
-          <div style={webModalStyles.backdrop}>
-            <div style={webModalStyles.card}>
-              <div style={{ fontWeight:700, marginBottom:8 }}>Pick date & time</div>
-              <input type="datetime-local" value={webValue} onChange={(e)=>setWebValue(e.target.value)} style={webModalStyles.input}/>
-              <div style={webModalStyles.row}>
-                <button onClick={confirmWebPicker} style={webModalStyles.primary}>OK</button>
-                <button onClick={cancelWebPicker} style={webModalStyles.secondary}>Cancel</button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        <View style={styles.rowBetween}>
-          <View style={{ flexDirection:"row", alignItems:"center" }}>
-            <Switch value={wholeDay} onValueChange={setWholeDay} />
-            <Text style={{ marginLeft:8 }}>Whole day search</Text>
+      <Page style={{ marginTop: wide ? -64 : -44 }}>
+        <View style={{ backgroundColor: "#fff", borderRadius: R.panel, borderWidth: 1, borderColor: C.line, padding: wide ? 24 : 16, gap: 16 }}>
+          <View style={{ flexDirection: wide ? "row" : "column", gap: wide ? 12 : 10, alignItems: wide ? "flex-end" : "stretch" }}>
+            <CityField label="From" icon="ellipse-outline" value={from} onChange={setFrom} placeholder="Anywhere" anyLabel="Anywhere" popular={popular} exclude={to ? [to] : []} style={{ flex: wide ? 1 : undefined }} />
+            <Animated.View style={[turned, wide ? { marginBottom: 6 } : { position: "absolute", right: 4, top: 68, zIndex: 2 }]}>
+              <IconButton icon={wide ? "swap-horizontal" : "swap-vertical"} label="Swap From and To" bg={C.panel} size={wide ? 44 : 40} onPress={swap} />
+            </Animated.View>
+            <CityField label="To" icon="location-outline" value={to} onChange={setTo} placeholder="Anywhere" anyLabel="Anywhere" popular={popular} exclude={from ? [from] : []} style={{ flex: wide ? 1 : undefined }} />
           </View>
-          {!wholeDay && (
-            <View style={[styles.inputRow,{ width:150, marginBottom:0 }]}>
-              <Ionicons name="time" color="#E53935" size={18} />
-              <TextInput placeholder="Window (mins)" style={styles.input} keyboardType="number-pad" value={windowMins} onChangeText={setWindowMins}/>
-            </View>
-          )}
+
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+            <Chip label="Any day" on={!day} onPress={() => { setDay(null); setPickDay(false); }} />
+            <Chip label="Today" on={!!day && !pickDay && sameDay(day, today)} onPress={() => { setDay(today); setPickDay(false); }} />
+            <Chip label="Tomorrow" on={!!day && !pickDay && sameDay(day, tomorrow)} onPress={() => { setDay(tomorrow); setPickDay(false); }} />
+            <Chip label={wide ? "Pick a date" : "Date"} aria-label="Pick a date" icon={wide ? "calendar-outline" : undefined} on={pickDay} onPress={() => { setPickDay(true); setDay(day || today); }} />
+          </View>
+          {pickDay ? <DateField label="Leaving on" mode="date" value={day || today} onChange={setDay} style={{ maxWidth: 260 }} /> : null}
+
+          {!wide ? <Chip label={more ? "Fewer filters" : extra ? `More filters (${extra} on)` : "More filters"} icon="options-outline" aria-expanded={more} onPress={() => setMore(!more)} /> : null}
+          {wide || more ? <>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+            {TIMES.map((t) => <Chip key={t.key} label={t.label} on={time === t.key} onPress={() => setTime(t.key)} />)}
+          </View>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+            <Stepper label="seats needed" value={seats} onChange={setSeats} max={10} format={(n) => (n ? plural(n, "seat") : "Any seats")} />
+            <Chip label="With people I know" icon="people-outline" on={people} onPress={() => setPeople(!people)} />
+            {user?.gender !== "M" ? <Chip label="Women only" icon="female" on={women} onPress={() => setWomen(!women)} /> : null}
+          </View>
+          </> : null}
         </View>
 
-        <View style={{ flexDirection:"row", alignItems:"center", marginTop:8 }}>
-          <Switch value={onlyMutuals} onValueChange={setOnlyMutuals} />
-          <Text style={{ marginLeft:8 }}>Only show with mutuals</Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 10, marginTop: 30, marginBottom: 4, minHeight: 44 }}>
+          <View aria-live="polite" style={{ flexShrink: 1 }}>
+            <T v="h2" heading>{rides ? `${plural(found.length, "ride")} ${filtered ? "found" : "coming up"}` : error ? "Rides" : "Loading rides…"}</T>
+            {(from || to) && found.length > 1 ? <T v="small">Rides with people you know come first</T> : null}
+          </View>
+          {filtered ? <Button small kind="light" icon="close" title="Clear filters" onPress={clear} /> : null}
         </View>
 
-        <View style={{ flexDirection:"row", flexWrap:"wrap", gap:10 }}>
-          <TouchableOpacity style={[styles.searchBtn, !canSearch && { opacity:0.6 }]} onPress={loadRecommendations} disabled={!canSearch}>
-            <Ionicons name="search" color="#fff" size={20} />
-            <Text style={styles.searchText}>Find Rides</Text>
-          </TouchableOpacity>
-          <TouchableOpacity style={[styles.searchBtn,{ backgroundColor:"#1976D2" }]} onPress={loadAllRides}>
-            <Ionicons name="list" color="#fff" size={20} />
-            <Text style={styles.searchText}>Show all rides</Text>
-          </TouchableOpacity>
-        </View>
-
-        {!canSearch && !showingAll && <Text style={{ marginTop:10, color:"#666" }}>Enter both From and To to search, or tap "Show all rides".</Text>}
-        {showingAll && !loading && <Text style={{ marginTop:10, color:"#444", fontWeight:"700" }}>All upcoming rides ({groups.length})</Text>}
-
-        {loading ? <ActivityIndicator size="large" color="#E53935" style={{ marginTop:16 }}/> : <FlatList data={groups} keyExtractor={(it)=>String(it.gid)} renderItem={renderItem} style={{ marginTop:10 }}/>}
-      </View>
-    </View>
+        {error ? (
+          <Empty title="Rides didn't load" body={error} action={<Button small kind="dark" title="Try again" loading={loading} onPress={load} />} />
+        ) : !rides ? (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 20, marginTop: 14 }}>
+            {[0, 1, 2].slice(0, wide ? 3 : 1).map((i) => <View key={i} style={{ flexGrow: 1, flexBasis: 280, height: 350, borderRadius: R.panel, backgroundColor: C.panel }} />)}
+          </View>
+        ) : !found.length ? (
+          <Empty title={filtered ? "No rides match yet" : "No rides coming up"}
+            body={filtered ? "Try another day or fewer filters, or offer this ride yourself and let others join." : "Offer the first one and others can join you."}
+            action={<Button small icon="add" title="Offer a ride" onPress={() => navigation.navigate("CreateTrip", { city: [from, to].find((c) => c && c !== "Patiala"), toPatiala: to === "Patiala" })} />} />
+        ) : sections.map((s, i) => (
+          <View key={s.title || i} style={{ marginTop: 14 }}>
+            {s.title ? <T v="strong" heading style={{ marginBottom: 12, fontSize: 17 }}>{s.title}</T> : null}
+            <RideGrid rides={s.rides} width={width} uid={user?.uid} onOpen={(g) => navigation.navigate("GroupDetails", { group: g })} />
+          </View>
+        ))}
+        {found.length > limit ? (
+          <View style={{ marginTop: 26, alignItems: "center" }}>
+            <Button kind="light" title={`Show ${Math.min(12, found.length - limit)} more`} onPress={() => setLimit(limit + 12)} />
+          </View>
+        ) : null}
+      </Page>
+    </ScrollView>
   );
 }
-
-const styles = StyleSheet.create({
-  sheet:{ flex:1, padding:16 },
-  header:{ fontSize:20, fontWeight:"700", marginBottom:12, color:"#222", textAlign:"center", flex:1 },
-  inputRow:{ flexDirection:"row", alignItems:"center", borderWidth:1, borderColor:"#ddd", borderRadius:12, paddingHorizontal:10, marginBottom:10, backgroundColor:"#fff" },
-  input:{ flex:1, paddingVertical:10, marginLeft:8 },
-  prefRow:{ flexDirection:"row", gap:10, marginVertical:6 },
-  prefBtn:{ paddingVertical:8, paddingHorizontal:16, borderRadius:18, backgroundColor:"rgba(0,0,0,0.06)", marginRight:10 },
-  prefBtnActive:{ backgroundColor:"#E53935" },
-  prefText:{ color:"#333", fontWeight:"600" },
-  prefTextActive:{ color:"#fff", fontWeight:"700" },
-  dateBtn:{ marginTop:6, flexDirection:"row", gap:8, alignItems:"center", backgroundColor:"#1976D2", paddingVertical:10, paddingHorizontal:12, borderRadius:12, alignSelf:"flex-start" },
-  dateText:{ color:"#fff", fontWeight:"700" },
-  row:{ flexDirection:"row", justifyContent:"space-between", alignItems:"center", marginTop:6 },
-  rowBetween:{ flexDirection:"row", justifyContent:"space-between", alignItems:"center", marginBottom:10 },
-  chip:{ paddingHorizontal:10, paddingVertical:4, borderRadius:12, marginLeft:10 },
-  chipText:{ fontSize:12, fontWeight:"600", color:"#333" },
-  card:{ backgroundColor:"rgba(255,255,255,0.95)", padding:14, borderRadius:14, marginTop:10, shadowColor:"#000", shadowOpacity:0.15, shadowRadius:6 },
-  cardTitle:{ fontSize:16, fontWeight:"700", color:"#222" },
-  small:{ fontSize:13, color:"#555" },
-  searchBtn:{ marginTop:10, flexDirection:"row", alignItems:"center", justifyContent:"center", backgroundColor:"#E53935", paddingVertical:12, borderRadius:12, alignSelf:"flex-start", paddingHorizontal:16 },
-  searchText:{ color:"#fff", fontWeight:"700", marginLeft:6 },
-  badge:{ alignSelf:"flex-start", backgroundColor:"#e8f0fe", paddingHorizontal:10, paddingVertical:4, borderRadius:12 },
-  badgeText:{ color:"#1a73e8", fontSize:12, fontWeight:"700" }
-});
-
-// web modal css
-const webModalStyles = {
-  backdrop:{ position:"fixed", inset:0, background:"rgba(0,0,0,0.35)", display:"flex", alignItems:"center", justifyContent:"center", zIndex: 9999 },
-  card:{ width:360, background:"#fff", borderRadius:12, padding:16, boxShadow:"0 10px 30px rgba(0,0,0,0.25)" },
-  input:{ width:"100%", padding:"10px 12px", borderRadius:8, border:"1px solid #ddd", fontSize:14, outline:"none" },
-  row:{ display:"flex", gap:8, justifyContent:"flex-end", marginTop:12 },
-  primary:{ padding:"8px 14px", borderRadius:8, border:"none", background:"#1976D2", color:"#fff", fontWeight:700, cursor:"pointer" },
-  secondary:{ padding:"8px 14px", borderRadius:8, border:"1px solid #ccc", background:"#fff", color:"#333", cursor:"pointer" },
-};

@@ -1,283 +1,146 @@
-import React, { useState, useEffect, useRef } from "react";
-import {
-  View, Text, TextInput, TouchableOpacity, StyleSheet, ScrollView,
-  Alert, ActivityIndicator, Platform
-} from "react-native";
+import React, { useEffect, useMemo, useState } from "react";
+import { Pressable, ScrollView, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import DateTimePickerModal from "react-native-modal-datetime-picker";
-import { BACKEND_BASE } from "../App";
-import MapBackdrop from "../components/MapBackdrop";
-import AsyncStorage from "@react-native-async-storage/async-storage";
+import { useFocusEffect } from "@react-navigation/native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { api, friendlyError, getUser } from "../lib/api";
+import { addDays } from "../lib/format";
+import CityField, { CityList } from "../components/CityPicker";
+import DateField from "../components/DateField";
+import { toast } from "../components/Feedback";
+import Page from "../components/Page";
+import RideCard from "../components/RideCard";
+import { Button, Chip, Field, Label, Stepper, T, useWide } from "../components/ui";
+import { C, R } from "../theme";
 
-// -------- helpers ----------
-async function safeFetch(url, opts = {}) {
-  try {
-    const resp = await fetch(url, opts);
-    let data = null;
-    try { data = await resp.json(); } catch { data = { ok: resp.ok, error: "Invalid JSON from server" }; }
-    return { resp, data };
-  } catch (e) {
-    return { resp: null, data: { ok:false, error: e.message || "Network error" } };
-  }
-}
-function normCity(s) {
-  return String(s || "").replace(/[^a-zA-Z.\-\s]/g, "").replace(/\s+/g, " ").trim();
-}
-function pad(n){ return String(n).padStart(2,"0"); }
-function toLocalDatetimeValue(d){
-  // "YYYY-MM-DDTHH:MM" (local) for <input type="datetime-local">
-  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-// --------------------------------
+const PHONE_RE = /^\+?[0-9 -]{7,20}$/;
+function defaultDeparture() { const d = addDays(new Date(), 1); d.setHours(17, 0, 0, 0); return d; }
+const blank = () => ({ city: "", toPatiala: false, stops: [], when: defaultDeparture(), capacity: 4, women: false, driver_name: "", driver_phone: "", car_model: "", car_number: "" });
 
-export default function CreateTripScreen({ route, navigation }) {
-  const routeUser = route?.params?.user || null;
-  const [user, setUser] = useState(routeUser);
-
-  const [start, setStart] = useState("");
-  const [dest, setDest] = useState("");
-  const [groupSize, setGroupSize] = useState("");
-  const [preference, setPreference] = useState("ALL");
-  const [date, setDate] = useState(new Date());
-  const [showPicker, setShowPicker] = useState(false);        // native picker
-  const [stopsText, setStopsText] = useState("");
-  // Optional driver / car details
-  const [driverName, setDriverName] = useState("");
-  const [driverPhone, setDriverPhone] = useState("");
-  const [carModel, setCarModel] = useState("");
-  const [carNumber, setCarNumber] = useState("");
+export default function CreateTripScreen({ navigation, route }) {
+  const wide = useWide();
+  const insets = useSafeAreaInsets();
+  const [user, setUser] = useState(null);
+  const [f, setF] = useState(blank);
+  const [errs, setErrs] = useState({});
+  const [addStop, setAddStop] = useState(false);
+  const [car, setCar] = useState(false);
   const [loading, setLoading] = useState(false);
+  const set = (k) => (v) => { setF((x) => ({ ...x, [k]: v })); setErrs((e) => ({ ...e, [k]: undefined })); };
 
-  // WEB datetime modal state
-  const [showWebPicker, setShowWebPicker] = useState(false);
-  const [webValue, setWebValue] = useState(toLocalDatetimeValue(new Date()));
+  useFocusEffect(React.useCallback(() => { getUser().then(setUser); }, []));
+  useEffect(() => {
+    const p = route.params;
+    if (!p?.city && !p?.toPatiala) return;
+    setF((x) => ({ ...x, city: p.city || x.city, toPatiala: !!p.toPatiala }));
+    navigation.setParams({ city: undefined, toPatiala: undefined });
+  }, [route.params, navigation]);
 
-  const isMounted = useRef(true);
-  useEffect(()=>{ isMounted.current = true; return ()=>{ isMounted.current=false; }; },[]);
-  useEffect(()=>{ (async()=>{
-    if(!user){ try{ const raw=await AsyncStorage.getItem("user"); if(raw && isMounted.current) setUser(JSON.parse(raw)); }catch{} }
-  })(); },[]);
+  const start = f.toPatiala ? f.city : "Patiala";
+  const dest = f.toPatiala ? "Patiala" : f.city;
+  const draft = useMemo(() => ({
+    start, dest, route: [start, ...f.stops, dest], departure_date: f.when.toISOString(), capacity: f.capacity, seats_left: f.capacity - 1,
+    preference: f.women ? "FEMALE_ONLY" : "ALL", members: user ? [user] : [],
+  }), [start, dest, f, user]);
 
-  function handleBack(){ navigation.goBack(); }
+  async function create() {
+    const e = {};
+    if (!f.city) e.city = "Choose a city.";
+    if (f.when.getTime() < Date.now()) e.when = "Choose a time that hasn't passed.";
+    if (f.driver_phone.trim() && !PHONE_RE.test(f.driver_phone.trim())) { e.driver_phone = "Enter 7 to 20 digits."; setCar(true); }
+    setErrs(e);
+    if (Object.keys(e).length) return toast("Check the highlighted fields.", "error");
 
-  // ------- open picker (web/native) -------
-  function openDatePicker(){
-    if(Platform.OS === "web"){
-      setWebValue(toLocalDatetimeValue(date));
-      setShowWebPicker(true);
-      return;
-    }
-    if(isMounted.current) setShowPicker(true);
-  }
-  function onPickerConfirm(selectedDate){
-    try{
-      if(!isMounted.current) return;
-      setShowPicker(false);
-      if(selectedDate instanceof Date && !isNaN(selectedDate.getTime())) setDate(selectedDate);
-    }catch{ try{ setShowPicker(false);}catch{} }
-  }
-  function onPickerCancel(){ try{ if(isMounted.current) setShowPicker(false);}catch{} }
-
-  // WEB modal handlers
-  function confirmWebPicker(){
-    if(!webValue) { setShowWebPicker(false); return; }
-    const d = new Date(webValue); // value is local
-    if(!isNaN(d.getTime())) setDate(d); else Alert.alert("Invalid date");
-    setShowWebPicker(false);
-  }
-  function cancelWebPicker(){ setShowWebPicker(false); }
-
-  async function onCreate(){
-    if(!start.trim() || !dest.trim() || !groupSize.trim()){
-      return Alert.alert("Missing Fields","Please fill From, To and Group size.");
-    }
     setLoading(true);
-    try{
-      // sanitize stops
-      let stopsPayload = null;
-      if(stopsText && stopsText.trim()){
-        const sLower = normCity(start).toLowerCase();
-        const dLower = normCity(dest).toLowerCase();
-        const seen = new Set();
-        const arr = stopsText.split(",").map(normCity).filter(Boolean).filter(x=>{
-          const v = x.toLowerCase(); if(v===sLower || v===dLower) return false; if(seen.has(v)) return false; seen.add(v); return true;
-        });
-        if(arr.length) stopsPayload = arr;
-      }
-
-      const payload = {
-        start: start.trim(),
-        dest: dest.trim(),
-        capacity: parseInt(groupSize,10) || 4,
-        preference: preference || "ALL",
-        departure: date ? date.toISOString() : null,
-        stops: stopsPayload,
-        driver_name: driverName.trim() || undefined,
-        driver_phone: driverPhone.trim() || undefined,
-        car_model: carModel.trim() || undefined,
-        car_number: carNumber.trim() || undefined,
-      };
-
-      const token = await AsyncStorage.getItem("accessToken");
-      if(!token){
-        setLoading(false);
-        Alert.alert("Login required","Please login first.");
-        navigation.reset({ index:0, routes:[{ name:"Login" }] });
-        return;
-      }
-      const headers = { "Content-Type":"application/json", Authorization:`Bearer ${token}` };
-
-      const { resp, data } = await safeFetch(`${BACKEND_BASE.replace(/\/+$/,"")}/create-trip`, {
-        method:"POST", headers, body: JSON.stringify(payload)
-      });
-
-      if(!resp || !resp.ok || !data?.ok){
-        setLoading(false);
-        if(data?.error && /auth|token/.test(String(data.error).toLowerCase())){
-          Alert.alert("Session expired","Please login again.");
-          await AsyncStorage.multiRemove(["user","accessToken","refreshToken"]);
-          navigation.reset({ index:0, routes:[{ name:"Login" }] });
-          return;
-        }
-        return Alert.alert("Create failed", data?.error || `HTTP ${resp?.status||"?"}`);
-      }
-
-      setLoading(false);
-      Alert.alert("Success","Group created successfully!");
-      navigation.navigate("Main",{ screen:"Groups", params:{ user }});
-    }catch(err){
-      setLoading(false);
-      console.error("create-trip error:", err);
-      Alert.alert("Network error","Could not reach server");
-    }
+    const txt = (k) => f[k].trim() || undefined;
+    const r = await api("/create-trip", {
+      method: "POST",
+      body: {
+        start, dest, stops: f.stops.length ? f.stops : null, capacity: f.capacity, departure: f.when.toISOString(),
+        preference: f.women ? "FEMALE_ONLY" : "ALL",
+        driver_name: txt("driver_name"), driver_phone: txt("driver_phone"), car_model: txt("car_model"), car_number: txt("car_number"),
+      },
+    });
+    setLoading(false);
+    if (r.expired) return;
+    if (!r.ok) return toast(friendlyError(r), "error");
+    setF(blank()); setCar(false);
+    toast("Ride offered. Others can join now.");
+    navigation.navigate("GroupDetails", { group: r.data.group });
   }
 
-  return (
-    <View style={{ flex:1 }}>
-      <MapBackdrop blur={false} />
-      <ScrollView style={{ flex:1 }} contentContainerStyle={styles.sheet} keyboardShouldPersistTaps="handled">
-        <View style={{ flexDirection:"row", justifyContent:"space-between", alignItems:"center" }}>
-          <TouchableOpacity onPress={handleBack} style={{ padding:6 }}>
-            <Ionicons name="arrow-back" size={22} color="#333" />
-          </TouchableOpacity>
-          <Text style={styles.header}>Create a Ride</Text>
-          <View style={{ width:36 }} />
+  const form = (
+    <View style={{ gap: 24, flex: wide ? 1.25 : undefined }}>
+      <View>
+        <Label>Direction</Label>
+        <View style={{ flexDirection: "row", gap: 8 }}>
+          <Chip label="From Patiala" on={!f.toPatiala} onPress={() => set("toPatiala")(false)} />
+          <Chip label="To Patiala" on={f.toPatiala} onPress={() => set("toPatiala")(true)} />
         </View>
-
-        <View style={styles.inputRow}>
-          <Ionicons name="pin" color="#E53935" size={18} />
-          <TextInput placeholder="From (city)" style={styles.input} value={start} onChangeText={setStart} />
+      </View>
+      <CityField label={f.toPatiala ? "Starting from" : "Going to"} icon="location-outline" placeholder="Choose a city" value={f.city} onChange={set("city")} error={errs.city} exclude={["Patiala", ...f.stops]} />
+      <View>
+        <Label hint="Riders can also find you by these">Stops on the way</Label>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+          {f.stops.map((s) => <Chip key={s} label={s} icon="close" aria-label={`Remove ${s}`} onPress={() => set("stops")(f.stops.filter((x) => x !== s))} />)}
+          <Chip label="Add a stop" icon="add" onPress={() => setAddStop(true)} />
         </View>
-
-        <View style={styles.inputRow}>
-          <Ionicons name="flag" color="#E53935" size={18} />
-          <TextInput placeholder="To (city)" style={styles.input} value={dest} onChangeText={setDest} />
-        </View>
-
-        <View style={styles.inputRow}>
-          <Ionicons name="people" color="#E53935" size={18} />
-          <TextInput placeholder="Total capacity (e.g., 4)" style={styles.input}
-            keyboardType="number-pad" value={groupSize} onChangeText={setGroupSize}/>
-        </View>
-
-        <View style={styles.prefRow}>
-          <TouchableOpacity style={[styles.prefBtn, preference==="ALL" && styles.prefBtnActive]} onPress={()=>setPreference("ALL")}>
-            <Text style={preference==="ALL"?styles.prefTextActive:styles.prefText}>All</Text>
-          </TouchableOpacity>
-          <TouchableOpacity style={[styles.prefBtn, preference==="FEMALE_ONLY" && styles.prefBtnActive]} onPress={()=>setPreference("FEMALE_ONLY")}>
-            <Text style={preference==="FEMALE_ONLY"?styles.prefTextActive:styles.prefText}>Female Only</Text>
-          </TouchableOpacity>
-        </View>
-
-        <TouchableOpacity style={styles.dateBtn} onPress={openDatePicker}>
-          <Ionicons name="calendar" color="#fff" size={20} />
-          <Text style={styles.dateText}>
-            {date.toDateString()} — {date.toLocaleTimeString([], { hour:"2-digit", minute:"2-digit" })}
-          </Text>
-        </TouchableOpacity>
-
-        {/* Native iOS/Android picker */}
-        <DateTimePickerModal isVisible={showPicker} mode="datetime" date={date}
-          onConfirm={onPickerConfirm} onCancel={onPickerCancel} />
-
-        {/* WEB datetime-local modal */}
-        {Platform.OS === "web" && showWebPicker && (
-          <div style={webModalStyles.backdrop}>
-            <div style={webModalStyles.card}>
-              <div style={{ fontWeight:700, marginBottom:8 }}>Pick date & time</div>
-              <input
-                type="datetime-local"
-                value={webValue}
-                onChange={(e)=>setWebValue(e.target.value)}
-                style={webModalStyles.input}
-              />
-              <div style={webModalStyles.row}>
-                <button onClick={confirmWebPicker} style={webModalStyles.primary}>OK</button>
-                <button onClick={cancelWebPicker} style={webModalStyles.secondary}>Cancel</button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        <View style={[styles.inputRow,{ alignItems:"flex-start" }]}>
-          <Ionicons name="git-branch" color="#E53935" size={18} style={{ marginTop:12 }} />
-          <TextInput
-            placeholder="Intermediate stops (comma-separated, e.g., Ambala, Ludhiana)"
-            style={[styles.input,{ minHeight:44 }]}
-            value={stopsText} onChangeText={setStopsText} multiline
-          />
-        </View>
-
-        <Text style={{ fontWeight:"700", color:"#444", marginBottom:6 }}>Driver & car (optional)</Text>
-        <View style={styles.inputRow}>
-          <Ionicons name="person" color="#E53935" size={18} />
-          <TextInput placeholder="Driver name" style={styles.input} value={driverName} onChangeText={setDriverName} />
-        </View>
-        <View style={styles.inputRow}>
-          <Ionicons name="call" color="#E53935" size={18} />
-          <TextInput placeholder="Driver phone number" style={styles.input} keyboardType="phone-pad" value={driverPhone} onChangeText={setDriverPhone} />
-        </View>
-        <View style={{ flexDirection:"row", gap:10 }}>
-          <View style={[styles.inputRow,{ flex:1 }]}>
-            <Ionicons name="car" color="#E53935" size={18} />
-            <TextInput placeholder="Car (e.g., Swift Dzire)" style={styles.input} value={carModel} onChangeText={setCarModel} />
+        <CityList visible={addStop} title="Add a stop" onClose={() => setAddStop(false)} onPick={(c) => set("stops")([...f.stops, c])} exclude={["Patiala", f.city, ...f.stops].filter(Boolean)} />
+      </View>
+      <View style={{ flexDirection: "row", gap: 12 }}>
+        <DateField label="Date" mode="date" value={f.when} onChange={set("when")} style={{ flex: 1 }} />
+        <DateField label="Time" mode="time" value={f.when} onChange={set("when")} error={errs.when} style={{ flex: 1 }} />
+      </View>
+      <View>
+        <Label hint="Including you">Seats in the car</Label>
+        <Stepper label="seats" min={2} max={50} value={f.capacity} onChange={set("capacity")} />
+      </View>
+      {user?.gender === "F" ? (
+        <View>
+          <Label>Who can join</Label>
+          <View style={{ flexDirection: "row", gap: 8 }}>
+            <Chip label="Everyone" on={!f.women} onPress={() => set("women")(false)} />
+            <Chip label="Women only" icon="female" on={f.women} onPress={() => set("women")(true)} />
           </View>
-          <View style={[styles.inputRow,{ flex:1 }]}>
-            <Ionicons name="card" color="#E53935" size={18} />
-            <TextInput placeholder="Car number (PB11AB1234)" style={styles.input} autoCapitalize="characters" value={carNumber} onChangeText={setCarNumber} />
-          </View>
+          {f.women ? <T v="small" style={{ marginTop: 8 }}>Men won&apos;t see this ride.</T> : null}
         </View>
+      ) : null}
 
-        <TouchableOpacity style={[styles.createBtn, loading && { opacity:0.7 }]} onPress={onCreate} disabled={loading}>
-          {loading ? <ActivityIndicator color="#fff"/> : (<><Ionicons name="checkmark-circle" color="#fff" size={20}/><Text style={styles.createText}>Create</Text></>)}
-        </TouchableOpacity>
-      </ScrollView>
+      <View style={{ borderTopWidth: 1, borderBottomWidth: 1, borderColor: C.line }}>
+        <Pressable role="button" aria-expanded={car} onPress={() => setCar(!car)} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 60 }}>
+          <View><T v="strong">Driver and car</T><T v="small">Optional. Helps riders find you.</T></View>
+          <Ionicons name={car ? "chevron-up" : "chevron-down"} size={20} color={C.slate} />
+        </Pressable>
+        {car ? (
+          <View style={{ gap: 16, paddingBottom: 20 }}>
+            <View style={{ flexDirection: wide ? "row" : "column", gap: 12 }}>
+              <Field style={{ flex: wide ? 1 : undefined }} label="Driver's name" value={f.driver_name} onChangeText={set("driver_name")} maxLength={64} />
+              <Field style={{ flex: wide ? 1 : undefined }} label="Driver's phone" value={f.driver_phone} onChangeText={set("driver_phone")} keyboardType="phone-pad" maxLength={20} error={errs.driver_phone} />
+            </View>
+            <View style={{ flexDirection: wide ? "row" : "column", gap: 12 }}>
+              <Field style={{ flex: wide ? 1 : undefined }} label="Car" placeholder="Swift Dzire" value={f.car_model} onChangeText={set("car_model")} maxLength={64} />
+              <Field style={{ flex: wide ? 1 : undefined }} label="Number plate" placeholder="PB11AB1234" value={f.car_number} onChangeText={(t) => set("car_number")(t.toUpperCase())} autoCapitalize="characters" maxLength={20} />
+            </View>
+          </View>
+        ) : null}
+      </View>
+      <Button title="Offer this ride" loading={loading} onPress={create} />
     </View>
   );
+
+  return (
+    <ScrollView style={{ flex: 1, backgroundColor: "#fff" }} contentContainerStyle={{ paddingTop: insets.top + (wide ? 44 : 24), paddingBottom: 64 }} keyboardShouldPersistTaps="handled">
+      <Page max={980}>
+        <T v="hero" heading style={{ color: C.ink, marginBottom: 6 }}>Offer a ride</T>
+        <T style={{ color: C.slate, marginBottom: 28 }}>Every ride starts or ends in Patiala.</T>
+        <View style={{ flexDirection: wide ? "row" : "column", gap: wide ? 56 : 28, alignItems: wide ? "flex-start" : "stretch" }}>
+          {form}
+          <View style={{ flex: wide ? 1 : undefined, order: wide ? 1 : -1 }}>
+            {wide ? <T v="strong" style={{ marginBottom: 10 }}>What riders will see</T> : null}
+            <View style={{ borderRadius: R.panel }}><RideCard ride={draft} uid={user?.uid} preview sceneHeight={wide ? 190 : 120} /></View>
+          </View>
+        </View>
+      </Page>
+    </ScrollView>
+  );
 }
-
-const styles = StyleSheet.create({
-  sheet:{ padding:16, paddingBottom:40 },
-  header:{ fontSize:20, fontWeight:"700", marginBottom:12, color:"#222", textAlign:"center", flex:1 },
-  inputRow:{ flexDirection:"row", alignItems:"center", borderWidth:1, borderColor:"#ddd", borderRadius:12, paddingHorizontal:10, marginBottom:10, backgroundColor:"rgba(255,255,255,0.95)" },
-  input:{ flex:1, padding:10 },
-  prefRow:{ flexDirection:"row", marginTop:4, marginBottom:10 },
-  prefBtn:{ paddingVertical:8, paddingHorizontal:16, borderRadius:18, backgroundColor:"rgba(0,0,0,0.06)", marginRight:10 },
-  prefBtnActive:{ backgroundColor:"#E53935" },
-  prefText:{ color:"#333", fontWeight:"600" },
-  prefTextActive:{ color:"#fff", fontWeight:"700" },
-  dateBtn:{ flexDirection:"row", alignItems:"center", justifyContent:"center", backgroundColor:"#1976D2", borderRadius:12, paddingVertical:10, marginBottom:10 },
-  dateText:{ color:"#fff", fontWeight:"600", marginLeft:8 },
-  createBtn:{ flexDirection:"row", alignItems:"center", justifyContent:"center", backgroundColor:"#43A047", borderRadius:12, paddingVertical:12, marginTop:6 },
-  createText:{ color:"#fff", fontWeight:"700", marginLeft:6 },
-});
-
-// simple inline CSS for web modal (kept separate for clarity)
-const webModalStyles = {
-  backdrop:{ position:"fixed", inset:0, background:"rgba(0,0,0,0.35)", display:"flex", alignItems:"center", justifyContent:"center", zIndex: 9999 },
-  card:{ width:360, background:"#fff", borderRadius:12, padding:16, boxShadow:"0 10px 30px rgba(0,0,0,0.25)" },
-  input:{ width:"100%", padding:"10px 12px", borderRadius:8, border:"1px solid #ddd", fontSize:14, outline:"none" },
-  row:{ display:"flex", gap:8, justifyContent:"flex-end", marginTop:12 },
-  primary:{ padding:"8px 14px", borderRadius:8, border:"none", background:"#1976D2", color:"#fff", fontWeight:700, cursor:"pointer" },
-  secondary:{ padding:"8px 14px", borderRadius:8, border:"1px solid #ccc", background:"#fff", color:"#333", cursor:"pointer" },
-};

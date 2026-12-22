@@ -1,422 +1,153 @@
-import React, { useEffect, useState, useMemo } from "react";
-import {
-  View, Text, StyleSheet, TouchableOpacity, Alert, Platform,
-  ScrollView, ActivityIndicator, RefreshControl
-} from "react-native";
+import React, { useCallback, useMemo, useState } from "react";
+import { RefreshControl, ScrollView, View } from "react-native";
+import { useFocusEffect } from "@react-navigation/native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { Ionicons } from "@expo/vector-icons";
-import { CommonActions, useIsFocused } from "@react-navigation/native";
-import { BACKEND_BASE } from "../App";
-import MapBackdrop from "../components/MapBackdrop";
+import { api, clearSession, friendlyError, getUser, publicApi } from "../lib/api";
+import { firstName, plural } from "../lib/format";
+import { confirm, toast } from "../components/Feedback";
+import Page, { useContentWidth } from "../components/Page";
+import { Avatar, PersonRow, Status } from "../components/People";
+import { RideGrid } from "../components/RideCard";
+import { Button, Chip, Empty, Segments, T, useWide } from "../components/ui";
+import { C, F } from "../theme";
 
-export default function ProfileScreen({ route, navigation }) {
-  const initialUser = route?.params?.user || null;
-  const [user, setUser] = useState(initialUser);
+const NO_RIDES = { upcoming: [], past: [] };
 
-  const [tabMain, setTabMain] = useState("created");   // created | joined | connections
-  const [tabSub, setTabSub] = useState("upcoming");    // upcoming | past  (rides only)
-
-  const [rides, setRides] = useState({
-    created: { upcoming: [], past: [] },
-    joined:  { upcoming: [], past: [] },
-  });
-
-  const [connections, setConnections] = useState([]);
-  const [incoming, setIncoming] = useState([]);   // requests waiting for me
-  const [outgoing, setOutgoing] = useState([]);   // requests I sent
-  const [loadingConn, setLoadingConn] = useState(false);
-  const [loadingRides, setLoadingRides] = useState(false);
+export default function ProfileScreen({ navigation }) {
+  const wide = useWide();
+  const width = useContentWidth();
+  const insets = useSafeAreaInsets();
+  const [user, setUser] = useState(null);
+  const [tab, setTab] = useState("joined");
+  const [when, setWhen] = useState("upcoming");
+  const [rides, setRides] = useState(null);
+  const [people, setPeople] = useState(null);
+  const [suggested, setSuggested] = useState([]);
+  const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(false);
+  const [busy, setBusy] = useState(null);
 
-  const isFocused = useIsFocused();
-  const apiBase = useMemo(() => BACKEND_BASE.replace(/\/+$/, ""), []);
+  const load = useCallback(async () => {
+    setUser(await getUser());
+    const [r, c, s] = await Promise.all([api("/my-rides"), api("/connections/me"), api("/connections/suggested")]);
+    if (r.expired || c.expired) return;
+    setError(r.ok && c.ok ? "" : friendlyError(r.ok ? c : r));
+    if (r.ok) setRides({ created: r.data.created || NO_RIDES, joined: r.data.joined || NO_RIDES });
+    if (c.ok) setPeople({ connections: c.data.connections || [], incoming: c.data.incoming || [], outgoing: c.data.outgoing || [] });
+    if (s.ok) setSuggested(s.data.suggested || []);
+  }, []);
+  useFocusEffect(useCallback(() => { load(); }, [load]));
 
-  async function getToken(){ return AsyncStorage.getItem("accessToken"); }
-  async function fetchJSON(url, opts = {}) {
-    const resp = await fetch(url, opts);
-    let data; try { data = await resp.json(); } catch { data = { ok: resp.ok, error:"Invalid JSON from server" }; }
-    return { resp, data };
+  // You're seated in rides you offer, so keep those out of the joined list
+  const mine = useMemo(() => {
+    const notOwn = (l) => l.filter((g) => Number(g.created_by) !== Number(user?.uid));
+    const j = rides?.joined || NO_RIDES;
+    return { created: rides?.created || NO_RIDES, joined: { upcoming: notOwn(j.upcoming), past: notOwn(j.past) } };
+  }, [rides, user]);
+  const total = (x) => x.upcoming.length + x.past.length;
+  const pending = useMemo(() => new Set([...(people?.outgoing || []), ...(people?.incoming || [])].map((u) => Number(u.uid))), [people]);
+  const maybe = suggested.filter((u) => !pending.has(Number(u.uid)));
+
+  async function act(u, path, body, done) {
+    setBusy(u.uid);
+    const r = await api(path, { method: "POST", body });
+    setBusy(null);
+    if (r.expired) return;
+    if (!r.ok) return toast(friendlyError(r), "error");
+    toast(done);
+    load();
+  }
+  const respond = (u, action) => act(u, "/connections/respond", { from_uid: u.uid, action }, action === "accept" ? `You and ${firstName(u.name)} are connected.` : "Request declined.");
+  const connect = (u) => act(u, "/connections", { other_uid: u.uid }, `Request sent to ${firstName(u.name)}.`);
+
+  async function logout() {
+    if (!(await confirm({ title: "Log out?", body: "Your rides and connections will be here when you come back.", action: "Log out" }))) return;
+    const refreshToken = await AsyncStorage.getItem("refreshToken");
+    if (refreshToken) publicApi("/logout", { method: "POST", body: { refreshToken } });
+    await clearSession();
+    navigation.getParent()?.reset({ index: 0, routes: [{ name: "Login" }] });
   }
 
-  useEffect(()=>{ (async()=>{
-    if(!initialUser){
-      try{ const raw = await AsyncStorage.getItem("user"); if(raw) setUser(JSON.parse(raw)); }catch{}
-    }
-  })(); }, []);
-
-  useEffect(()=>{ (async()=>{
-    if(!isFocused) return;
-    await loadRides();
-    await loadConnections();
-  })(); }, [isFocused]);
-
-  useEffect(()=>{ if(tabMain==="created" || tabMain==="joined") setTabSub("upcoming"); },[tabMain]);
-
-  async function loadRides(){
-    try{
-      setLoadingRides(true);
-      const token = await getToken(); if(!token) return;
-      const { resp, data } = await fetchJSON(`${apiBase}/my-rides`, { headers:{ Authorization:`Bearer ${token}` } });
-      if(resp.ok && data?.ok){
-        setRides({
-          created: {
-            upcoming: data?.created?.upcoming || [],
-            past:     data?.created?.past     || [],
-          },
-          joined: {
-            upcoming: data?.joined?.upcoming || [],
-            past:     data?.joined?.past     || [],
-          },
-        });
-      }
-    } finally { setLoadingRides(false); }
-  }
-
-  async function loadConnections(){
-    try{
-      setLoadingConn(true);
-      const token = await getToken(); if(!token) return;
-      const { resp, data } = await fetchJSON(`${apiBase}/connections/me`, { headers:{ Authorization:`Bearer ${token}` } });
-      if(resp.ok && data?.ok){
-        setConnections(Array.isArray(data.connections)? data.connections: []);
-        setIncoming(Array.isArray(data.incoming)? data.incoming: []);
-        setOutgoing(Array.isArray(data.outgoing)? data.outgoing: []);
-      }
-    } finally { setLoadingConn(false); }
-  }
-
-  async function respondTo(from_uid, action){
-    try{
-      const token = await getToken(); if(!token) return Alert.alert("Login required");
-      const { resp, data } = await fetchJSON(`${apiBase}/connections/respond`, {
-        method:"POST",
-        headers:{ "Content-Type":"application/json", Authorization:`Bearer ${token}` },
-        body: JSON.stringify({ from_uid, action }),
-      });
-      if(!resp?.ok || !data?.ok) return Alert.alert("Failed", data?.error || `HTTP ${resp?.status||"?"}`);
-      await loadConnections();
-    } catch(e){
-      Alert.alert("Network error", e?.message || "Try again later");
-    }
-  }
-
-  async function onRefresh(){ setRefreshing(true); try{ tabMain==="connections" ? await loadConnections() : await loadRides(); } finally{ setRefreshing(false); } }
-
-  async function handleLogout(){
-    try{
-      const accessToken = await AsyncStorage.getItem("accessToken");
-      const refreshToken = await AsyncStorage.getItem("refreshToken");
-      try { await fetch(`${apiBase}/logout`, { method:"POST", headers:{ "Content-Type":"application/json", Authorization: accessToken?`Bearer ${accessToken}`:undefined }, body: JSON.stringify({ refreshToken }) }); } catch {}
-      await AsyncStorage.multiRemove(["user","accessToken","refreshToken"]);
-    } finally {
-      navigation.dispatch(CommonActions.reset({ index:0, routes:[{ name:"Login" }]}));
-      if(typeof window!=="undefined" && window.history){ try{ window.history.replaceState(null,"","/"); }catch{} }
-    }
-  }
-  function confirmLogout(){
-    if(Platform.OS==="web" && window?.confirm) return window.confirm("Logout?") && handleLogout();
-    Alert.alert("Logout","Are you sure you want to logout?",[
-      { text:"Cancel", style:"cancel" }, { text:"Logout", style:"destructive", onPress: handleLogout }
-    ]);
-  }
-
-  const counts = useMemo(()=>{
-    const cU = rides.created.upcoming.length, cP = rides.created.past.length;
-    const jU = rides.joined.upcoming.length,  jP = rides.joined.past.length;
-    return {
-      created: { upcoming:cU, past:cP, total:cU+cP },
-      joined:  { upcoming:jU, past:jP, total:jU+jP },
-      connections: connections.length,
-    };
-  },[rides, connections]);
-
-  const list = (tabMain==="created" || tabMain==="joined") ? (rides?.[tabMain]?.[tabSub] || []) : [];
-
-  const formatDT = (iso) => {
-    if(!iso) return "-";
-    const d = new Date(iso); if(isNaN(d.getTime())) return "-";
-    const day = d.toLocaleDateString([], { weekday:"short", day:"2-digit", month:"short" });
-    const time = d.toLocaleTimeString([], { hour:"2-digit", minute:"2-digit" });
-    return `${day} • ${time}`;
-  };
-  const memberPreview = (members=[])=>{
-    const shown = members.slice(0,3);
-    const more  = Math.max(0, members.length - shown.length);
-    const names = shown.map(m => `${m.name}${typeof m.year!=="undefined" ? ` — Yr ${m.year}` : ""}`);
-    return `${names.join(" • ")}${more ? ` • +${more} more` : ""}`;
-  };
-  const routeLine = (g)=>(g?.route || []).join(" → ");
-
-  async function leaveGroup(gid){
-    try{
-      const token = await getToken(); if(!token) return Alert.alert("Login required");
-      if (Platform.OS === "web") {
-        if (!window.confirm("Leave this group?")) return;
-      } else {
-        let proceed=false;
-        await new Promise(res=>{
-          Alert.alert("Leave Group","Are you sure you want to leave this group?",[
-            { text:"Cancel", style:"cancel", onPress:()=>{ proceed=false; res(); } },
-            { text:"Leave", style:"destructive", onPress:()=>{ proceed=true; res(); } },
-          ]);
-        });
-        if(!proceed) return;
-      }
-
-      const { resp, data } = await fetchJSON(`${apiBase}/leave-group`, {
-        method:"POST",
-        headers:{ "Content-Type":"application/json", Authorization:`Bearer ${token}` },
-        body: JSON.stringify({ gid }),
-      });
-      if(!resp?.ok || !data?.ok) return Alert.alert("Failed", data?.error || `HTTP ${resp?.status||"?"}`);
-
-      setRides(prev => ({
-        ...prev,
-        joined: {
-          upcoming: (prev.joined.upcoming || []).filter(g => Number(g.gid)!==Number(gid)),
-          past:     (prev.joined.past || []).filter(g => Number(g.gid)!==Number(gid)),
-        }
-      }));
-      Alert.alert("Left group","You are no longer a member.");
-    } catch(e){
-      Alert.alert("Network error", e?.message || "Try again later");
-    }
-  }
-
-  const RideCard = ({ g }) => (
-    <TouchableOpacity
-      style={styles.rideCard}
-      onPress={() => navigation.navigate("GroupDetails", { group: g, user })}
-      activeOpacity={0.9}
-    >
-      <Text style={{ fontWeight:"700", color:"#222", fontSize:15 }}>{routeLine(g)}</Text>
-
-      <View style={styles.rowWrap}>
-        <View style={[styles.chip, g.preference==="FEMALE_ONLY" ? styles.chipPink : styles.chipBlue]}>
-          <Ionicons name="people" size={12} color="#1a237e" />
-          <Text style={styles.chipText}>{g.preference || "ALL"}</Text>
-        </View>
-
-        <View style={styles.pill}>
-          <Ionicons name="car-outline" size={12} color="#333" />
-          <Text style={styles.pillText}>{g.seats_left} seats left • {g.capacity} capacity</Text>
-        </View>
-
-        <View style={styles.pill}>
-          <Ionicons name="time-outline" size={12} color="#333" />
-          <Text style={styles.pillText}>{formatDT(g.departure_date)}</Text>
-        </View>
-
-        {tabMain === "joined" && (
-          <TouchableOpacity onPress={() => leaveGroup(g.gid)} style={styles.leaveBtn}>
-            <Ionicons name="exit-outline" size={14} color="#fff" />
-            <Text style={styles.leaveText}>Leave</Text>
-          </TouchableOpacity>
-        )}
-      </View>
-
-      {Array.isArray(g.members) && g.members.length > 0 && (
-        <View style={{ marginTop: 8 }}>
-          <Text style={{ color:"#666" }}>{memberPreview(g.members)}</Text>
-        </View>
-      )}
-    </TouchableOpacity>
-  );
+  const list = tab === "people" ? [] : mine[tab][when];
+  const line = (u) => (u.year != null ? `Year ${u.year}` : null);
+  const Section = ({ title, children }) => <View style={{ marginTop: 28 }}><T v="h2" heading>{title}</T>{children}</View>;
 
   return (
-    <View style={{ flex: 1 }}>
-      <MapBackdrop blur />
-      {/* Pin the card from top & bottom so inner ScrollView can scroll */}
-      <View style={styles.card}>
-        {/* Header */}
-        <View style={styles.headerRow}>
-          <TouchableOpacity onPress={() => navigation.goBack()} style={{ padding: 6 }}>
-            <Ionicons name="arrow-back" size={22} color="#333" />
-          </TouchableOpacity>
-          <Text style={styles.title}>Profile</Text>
-          <TouchableOpacity onPress={confirmLogout} style={{ padding: 6 }}>
-            <Ionicons name="log-out-outline" size={22} color="#E53935" />
-          </TouchableOpacity>
-        </View>
-
-        {/* Non-scrolling top info */}
-        <Text style={styles.item}>Name: {user?.name ?? "-"}</Text>
-        <Text style={styles.item}>Email: {user?.email ?? "-"}</Text>
-        <Text style={styles.item}>UID: {user?.uid ?? "-"}</Text>
-        <Text style={styles.item}>Gender: {user?.gender ?? "-"}</Text>
-        {user?.roll_no || user?.rollNo ? <Text style={styles.item}>Roll No: {user.roll_no || user.rollNo}</Text> : null}
-        {typeof user?.year !== "undefined" ? <Text style={styles.item}>Year: {String(user.year)}</Text> : null}
-
-        {/* Tabs */}
-        <View style={styles.tabMainRow}>
-          {[
-            { key: "created", label: "CREATED", count: counts.created.total },
-            { key: "joined", label: "JOINED", count: counts.joined.total },
-            { key: "connections", label: "CONNECTIONS", count: counts.connections, alert: incoming.length },
-          ].map((t) => (
-            <TouchableOpacity
-              key={t.key}
-              style={[styles.tabMainBtn, tabMain === t.key && styles.tabActive]}
-              onPress={async () => {
-                setTabMain(t.key);
-                if (t.key === "connections") await loadConnections();
-              }}
-            >
-              <Text style={tabMain === t.key ? styles.tabTextActive : styles.tabText}>{t.label}</Text>
-              <View style={styles.badge}>
-                <Text style={tabMain === t.key ? styles.badgeTextActive : styles.badgeText}>{t.count}</Text>
-              </View>
-              {t.alert > 0 && (
-                <View style={styles.alertBadge}><Text style={styles.alertBadgeText}>{t.alert} new</Text></View>
-              )}
-            </TouchableOpacity>
-          ))}
-        </View>
-
-        {(tabMain === "created" || tabMain === "joined") && (
-          <View style={styles.tabSubRow}>
-            {[
-              { key:"upcoming", label:"UPCOMING", count:counts[tabMain].upcoming },
-              { key:"past",     label:"PAST",     count:counts[tabMain].past }
-            ].map(t=>(
-              <TouchableOpacity key={t.key} style={[styles.tabSubBtn, tabSub===t.key && styles.tabActiveSub]} onPress={()=>setTabSub(t.key)}>
-                <Text style={tabSub===t.key ? styles.tabTextActive : styles.tabText}>{t.label}</Text>
-                <View style={styles.badgeSmall}><Text style={tabSub===t.key ? styles.badgeTextActive : styles.badgeText}>{t.count}</Text></View>
-              </TouchableOpacity>
-            ))}
+    <ScrollView style={{ flex: 1, backgroundColor: "#fff" }} contentContainerStyle={{ paddingBottom: 64 }}
+      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={async () => { setRefreshing(true); await load(); setRefreshing(false); }} />}>
+      <View style={{ backgroundColor: C.panel, paddingTop: insets.top + (wide ? 44 : 24), paddingBottom: wide ? 36 : 24 }}>
+        <Page style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 18 }}>
+          <Avatar name={user?.name} uid={user?.uid} size={wide ? 84 : 60} />
+          <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 200 }}>
+            <T v="hero" heading style={{ color: C.ink, fontSize: wide ? 34 : 26, lineHeight: wide ? 41 : 32 }}>{user?.name || " "}</T>
+            <T style={{ color: C.slate }}>{user ? [user.year != null ? `Year ${user.year}` : null, user.roll_no || user.rollNo ? `Roll number ${user.roll_no || user.rollNo}` : null].filter(Boolean).join(", ") : " "}</T>
+            <T style={{ color: C.slate }}>{user?.email || " "}</T>
           </View>
-        )}
-
-        {/* Scroll area */}
-        <View style={{ flex: 1, marginTop: 8 }}>
-          {tabMain === "connections" ? (
-            <ScrollView
-              style={{ flex: 1 }}
-              contentContainerStyle={{ paddingBottom: 16 }}
-              refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
-            >
-              {/* Requests waiting for my answer */}
-              {incoming.length > 0 && (
-                <View style={{ marginBottom: 14 }}>
-                  <Text style={styles.sectionTitle}>Connection Requests ({incoming.length})</Text>
-                  {incoming.map((u) => (
-                    <View key={`in-${u.uid}`} style={styles.connCard}>
-                      <Ionicons name="person-circle-outline" size={28} color="#7e57c2" />
-                      <View style={{ marginLeft: 10, flex: 1 }}>
-                        <Text style={{ fontWeight: "700", color: "#222" }}>{u.name || `User #${u.uid}`}</Text>
-                        <Text style={{ color: "#555" }}>wants to connect{u.year != null ? ` • Year ${u.year}` : ""}</Text>
-                      </View>
-                      <TouchableOpacity onPress={() => respondTo(u.uid, "accept")} style={[styles.reqBtn, { backgroundColor: "#43a047" }]}>
-                        <Ionicons name="checkmark" size={16} color="#fff" /><Text style={styles.refreshText}>Accept</Text>
-                      </TouchableOpacity>
-                      <TouchableOpacity onPress={() => respondTo(u.uid, "decline")} style={[styles.reqBtn, { backgroundColor: "#8e0000", marginLeft: 6 }]}>
-                        <Ionicons name="close" size={16} color="#fff" />
-                      </TouchableOpacity>
-                    </View>
-                  ))}
-                </View>
-              )}
-
-              <View style={styles.rowBetween}>
-                <Text style={styles.sectionTitle}>My Connections</Text>
-                <TouchableOpacity onPress={loadConnections} style={styles.refreshBtn} disabled={loadingConn}>
-                  {loadingConn ? <ActivityIndicator size="small" color="#fff" /> : (<><Ionicons name="refresh" size={16} color="#fff" /><Text style={styles.refreshText}>Refresh</Text></>)}
-                </TouchableOpacity>
-              </View>
-              {loadingConn ? (
-                <ActivityIndicator size="large" color="#1976D2" style={{ marginTop: 16 }} />
-              ) : connections.length === 0 ? (
-                <Text style={{ color: "#666", marginTop: 8 }}>No connections yet. Connect with members from any group.</Text>
-              ) : (
-                connections.map((u) => (
-                  <View key={u.uid} style={styles.connCard}>
-                    <Ionicons name="person-circle-outline" size={28} color="#1a73e8" />
-                    <View style={{ marginLeft: 10, flex: 1 }}>
-                      <Text style={{ fontWeight: "700", color: "#222" }}>{u.name || `User #${u.uid}`}</Text>
-                      <Text style={{ color: "#555" }}>{typeof u.year !== "undefined" ? `Year ${u.year}` : "Student"}</Text>
-                    </View>
-                    <View style={styles.connBadge}><Ionicons name="checkmark-done" size={14} color="#fff" /><Text style={styles.connBadgeText}>1st • Connected</Text></View>
-                  </View>
-                ))
-              )}
-
-              {/* Requests I sent that are still waiting */}
-              {outgoing.length > 0 && (
-                <View style={{ marginTop: 14 }}>
-                  <Text style={styles.sectionTitle}>Sent Requests ({outgoing.length})</Text>
-                  {outgoing.map((u) => (
-                    <View key={`out-${u.uid}`} style={styles.connCard}>
-                      <Ionicons name="person-circle-outline" size={28} color="#9e9e9e" />
-                      <View style={{ marginLeft: 10, flex: 1 }}>
-                        <Text style={{ fontWeight: "700", color: "#222" }}>{u.name || `User #${u.uid}`}</Text>
-                        <Text style={{ color: "#555" }}>Waiting for them to accept</Text>
-                      </View>
-                      <View style={[styles.connBadge, { backgroundColor: "#9e9e9e" }]}><Ionicons name="time-outline" size={14} color="#fff" /><Text style={styles.connBadgeText}>Pending</Text></View>
-                    </View>
-                  ))}
-                </View>
-              )}
-            </ScrollView>
-          ) : (
-            <ScrollView
-              style={{ flex: 1 }}
-              contentContainerStyle={{ paddingBottom: 16 }}
-              refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
-            >
-              {loadingRides ? (
-                <ActivityIndicator size="large" color="#E53935" style={{ marginTop: 16 }} />
-              ) : list.length === 0 ? (
-                <Text style={{ color: "#666" }}>No rides here.</Text>
-              ) : (
-                list.map(g => <RideCard key={g.gid} g={g} />)
-              )}
-            </ScrollView>
-          )}
-        </View>
+          <Button small kind="light" icon="log-out-outline" title="Log out" onPress={logout} />
+        </Page>
       </View>
-    </View>
+
+      <Page>
+        <Segments value={tab} onChange={(t) => { setTab(t); setWhen("upcoming"); }} style={{ marginTop: 10 }}
+          options={[
+            { key: "joined", label: "Joined", count: rides ? total(mine.joined) : null },
+            { key: "created", label: "Offered", count: rides ? total(mine.created) : null },
+            { key: "people", label: "People", count: people ? people.connections.length : null, dot: !!people?.incoming.length },
+          ]} />
+        {error ? <View style={{ marginTop: 24 }}><Empty title="Some things didn't load" body={error} action={<Button small kind="dark" title="Try again" onPress={load} />} /></View> : null}
+
+        {tab !== "people" && rides ? (
+          <>
+            <View style={{ flexDirection: "row", gap: 8, marginVertical: 20 }}>
+              <Chip label={`Upcoming ${mine[tab].upcoming.length}`} on={when === "upcoming"} onPress={() => setWhen("upcoming")} />
+              <Chip label={`Past ${mine[tab].past.length}`} on={when === "past"} onPress={() => setWhen("past")} />
+            </View>
+            {list.length ? <RideGrid rides={list} width={width} uid={user?.uid} onOpen={(g) => navigation.navigate("GroupDetails", { group: g })} /> : (
+              <Empty title={when === "past" ? "No past rides" : tab === "joined" ? "You haven't joined a ride" : "You haven't offered a ride"}
+                body={when === "past" ? "Rides move here once they've left." : tab === "joined" ? "Find one going your way and take a seat." : "Heading somewhere? Offer your empty seats."}
+                action={when === "past" ? null : tab === "joined"
+                  ? <Button small title="Find a ride" onPress={() => navigation.navigate("Groups")} />
+                  : <Button small title="Offer a ride" onPress={() => navigation.navigate("CreateTrip")} />} />
+            )}
+          </>
+        ) : null}
+
+        {tab === "people" && people ? (
+          <View style={{ maxWidth: 720 }}>
+            {people.incoming.length ? (
+              <Section title={plural(people.incoming.length, "request")}>
+                {people.incoming.map((u) => (
+                  <PersonRow key={u.uid} person={u} line={[line(u), "wants to connect"].filter(Boolean).join(", ")}>
+                    <Button small title="Accept" loading={busy === u.uid} onPress={() => respond(u, "accept")} />
+                    <Button small kind="light" title="Decline" disabled={busy === u.uid} onPress={() => respond(u, "decline")} />
+                  </PersonRow>
+                ))}
+              </Section>
+            ) : null}
+            <Section title="Your connections">
+              {people.connections.length ? people.connections.map((u) => <PersonRow key={u.uid} person={u} line={line(u)} />) : (
+                <T style={{ color: C.slate, marginTop: 6 }}>None yet. Open a ride and tap Connect next to someone you know.</T>
+              )}
+            </Section>
+            {people.outgoing.length ? (
+              <Section title="Requests you sent">
+                {people.outgoing.map((u) => <PersonRow key={u.uid} person={u} line={line(u)}><Status icon="time-outline" label="Waiting" /></PersonRow>)}
+              </Section>
+            ) : null}
+            {maybe.length ? (
+              <Section title="Friends of friends">
+                {maybe.slice(0, 8).map((u) => (
+                  <PersonRow key={u.uid} person={u} line={line(u)}>
+                    <Button small kind="light" icon="person-add-outline" title="Connect" aria-label={`Connect with ${u.name}`} loading={busy === u.uid} onPress={() => connect(u)} />
+                  </PersonRow>
+                ))}
+              </Section>
+            ) : null}
+          </View>
+        ) : null}
+        {!rides && !error ? <T style={{ color: C.slate, marginTop: 28, fontFamily: F.body }}>Loading your rides…</T> : null}
+      </Page>
+    </ScrollView>
   );
 }
-
-const styles = StyleSheet.create({
-  // Pin card from top & bottom to give it a fixed, scrollable height
-  card:{ position:"absolute", top:60, bottom:16, left:16, right:16, backgroundColor:"rgba(255,255,255,0.95)", padding:20, borderRadius:16, shadowColor:"#000", shadowOpacity:0.2, shadowRadius:6 },
-  headerRow:{ flexDirection:"row", justifyContent:"space-between", alignItems:"center", marginBottom:8 },
-  title:{ fontSize:20, fontWeight:"700", color:"#E53935" },
-  item:{ fontSize:14, color:"#444", marginTop:8 },
-
-  tabMainRow:{ flexDirection:"row", marginTop:14, flexWrap:"wrap" },
-  tabSubRow:{ flexDirection:"row", marginTop:8, flexWrap:"wrap" },
-
-  tabMainBtn:{ paddingVertical:8, paddingHorizontal:14, borderRadius:14, backgroundColor:"rgba(0,0,0,0.06)", marginRight:10, flexDirection:"row", alignItems:"center", gap:8 },
-  tabSubBtn:{  paddingVertical:6, paddingHorizontal:12, borderRadius:12, backgroundColor:"rgba(0,0,0,0.06)", marginRight:10, flexDirection:"row", alignItems:"center", gap:6 },
-
-  tabActive:{ backgroundColor:"#E53935" }, tabActiveSub:{ backgroundColor:"#1976D2" },
-  tabText:{ color:"#333", fontWeight:"700" }, tabTextActive:{ color:"#fff", fontWeight:"700" },
-
-  badge:{ backgroundColor:"rgba(0,0,0,0.08)", paddingHorizontal:8, paddingVertical:2, borderRadius:9999 },
-  badgeSmall:{ backgroundColor:"rgba(0,0,0,0.08)", paddingHorizontal:6, paddingVertical:1, borderRadius:9999 },
-  badgeText:{ color:"#222", fontSize:12, fontWeight:"700" }, badgeTextActive:{ color:"#fff", fontSize:12, fontWeight:"700" },
-
-  rideCard:{ backgroundColor:"rgba(255,255,255,0.95)", borderRadius:12, padding:12, marginTop:10, borderWidth:1, borderColor:"#eee" },
-  rowWrap:{ flexDirection:"row", flexWrap:"wrap", alignItems:"center", gap:8, marginTop:6 },
-  chip:{ flexDirection:"row", alignItems:"center", gap:6, paddingHorizontal:10, paddingVertical:4, borderRadius:9999 },
-  chipBlue:{ backgroundColor:"#b3e5fc" }, chipPink:{ backgroundColor:"#f8bbd0" },
-  chipText:{ fontSize:12, fontWeight:"700", color:"#1a237e" },
-  pill:{ flexDirection:"row", alignItems:"center", gap:6, paddingHorizontal:10, paddingVertical:4, borderRadius:10, backgroundColor:"rgba(0,0,0,0.05)" },
-  pillText:{ fontSize:12, color:"#333", fontWeight:"600" },
-
-  leaveBtn:{ marginLeft:"auto", flexDirection:"row", alignItems:"center", gap:6, backgroundColor:"#8e0000", paddingVertical:6, paddingHorizontal:10, borderRadius:8 },
-  leaveText:{ color:"#fff", fontWeight:"700" },
-
-  sectionTitle:{ fontSize:16, fontWeight:"700", color:"#222" },
-  rowBetween:{ flexDirection:"row", justifyContent:"space-between", alignItems:"center", marginBottom:6 },
-  connCard:{ flexDirection:"row", alignItems:"center", backgroundColor:"rgba(255,255,255,0.95)", borderRadius:12, padding:12, marginTop:8, borderWidth:1, borderColor:"#eee" },
-  connBadge:{ flexDirection:"row", alignItems:"center", gap:4, backgroundColor:"#43a047", paddingVertical:4, paddingHorizontal:8, borderRadius:9999 },
-  connBadgeText:{ color:"#fff", fontWeight:"700", fontSize:12 },
-  refreshBtn:{ flexDirection:"row", alignItems:"center", gap:6, backgroundColor:"#1a73e8", paddingVertical:6, paddingHorizontal:10, borderRadius:8 },
-  refreshText:{ color:"#fff", fontWeight:"700" },
-  reqBtn:{ flexDirection:"row", alignItems:"center", gap:4, paddingVertical:6, paddingHorizontal:10, borderRadius:8 },
-  alertBadge:{ backgroundColor:"#ff9800", paddingHorizontal:6, paddingVertical:1, borderRadius:9999 },
-  alertBadgeText:{ color:"#fff", fontSize:11, fontWeight:"700" },
-});

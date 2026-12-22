@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { ActivityIndicator, Platform, Pressable, Text, TextInput, View, useWindowDimensions } from "react-native";
 import Animated, { useAnimatedStyle, useSharedValue, withSpring, withTiming } from "react-native-reanimated";
 import { Ionicons } from "@expo/vector-icons";
-import { C, F, R, WIDE } from "../theme";
+import { BRAND, C, F, R, WIDE } from "../theme";
 
 export const useWide = () => useWindowDimensions().width >= WIDE;
 
@@ -36,6 +36,7 @@ export function Press({ style, children, disabled, outerStyle, ...p }) {
 
 const KINDS = {
   primary: { bg: C.green, hover: "#096A32", fg: "#fff" },
+  brand: { bg: BRAND.red, hover: BRAND.deep, fg: "#fff" },
   dark: { bg: C.ink, hover: "#363A43", fg: "#fff" },
   light: { bg: "#fff", hover: "#E9EDF3", fg: C.ink, border: C.line },
   danger: { bg: "#fff", hover: C.redSoft, fg: "#B3232E", border: "#EBC3C6" },
@@ -87,14 +88,14 @@ export function Chip({ label, on, icon, onPress, ...p }) {
 }
 
 /** Two to four mutually exclusive views. */
-export function Segments({ options, value, onChange, style }) {
+export function Segments({ options, value, onChange, style, accent = C.green }) {
   return (
     <View role="tablist" style={[{ flexDirection: "row", borderBottomWidth: 1, borderColor: C.line }, style]}>
       {options.map((o) => {
         const on = o.key === value;
         return (
           <Pressable key={o.key} role="tab" aria-selected={on} onPress={() => onChange(o.key)}
-            style={{ flexGrow: 1, flexBasis: 0, minHeight: 50, alignItems: "center", justifyContent: "center", borderBottomWidth: 3, marginBottom: -1, borderColor: on ? C.green : "transparent" }}>
+            style={{ flexGrow: 1, flexBasis: 0, minHeight: 50, alignItems: "center", justifyContent: "center", borderBottomWidth: 3, marginBottom: -1, borderColor: on ? accent : "transparent" }}>
             <Text style={{ fontFamily: on ? F.bold : F.medium, fontSize: 15, color: on ? C.ink : C.slate }}>
               {o.label}{o.count != null ? ` ${o.count}` : ""}
             </Text>

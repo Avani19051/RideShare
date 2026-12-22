@@ -5,12 +5,12 @@ import { useReducedMotion } from "react-native-reanimated";
 
 export const HAS_3D = true;
 
-export default forwardRef(function Stage({ mode, riders, capacity = 4, labels, labelRange, onFail }, ref) {
+export default forwardRef(function Stage({ mode, riders, capacity = 4, labels, onFail }, ref) {
   const canvas = useRef(null);
   const stage = useRef(null);
   const still = useReducedMotion();
   const latest = useRef({});
-  latest.current = { riders, capacity, labels, labelRange, onFail };
+  latest.current = { riders, capacity, labels, onFail };
 
   useEffect(() => {
     let gone = false;

@@ -243,7 +243,7 @@ export function createStage(canvas, opts) {
     if (!road) return;
     labels = list.slice(0, 6).map((text, i, a) => {
       const s = label(text);
-      const [t0, t1] = wide ? [0.4, 0.92] : opts.labelRange || [0.12, 0.88]; // stretch of road free of headline
+      const [t0, t1] = wide ? [0.4, 0.92] : [0.12, 0.88]; // stretch of road free of headline
       const t = t0 + ((t1 - t0) * i) / Math.max(1, a.length - 1);
       const { p } = road.frame(t);
       const base = wide ? new THREE.Vector3(p.x, p.y + (i % 2 ? 1.25 : 0.8), p.z * 0.4) : new THREE.Vector3((i % 2 ? 1 : -1) * 1.75, p.y + 0.3, 0.7);

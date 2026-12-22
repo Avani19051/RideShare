@@ -17,6 +17,7 @@ import { RedHatText_500Medium } from "@expo-google-fonts/red-hat-text/500Medium"
 import { RedHatText_600SemiBold } from "@expo-google-fonts/red-hat-text/600SemiBold";
 
 import { FeedbackHost, toast } from "./components/Feedback";
+import { skipIntro } from "./components/Intro";
 import TabBar from "./components/TabBar";
 import { useWide } from "./components/ui";
 import { setSessionExpiredHandler } from "./lib/api";
@@ -56,7 +57,10 @@ export default function App() {
   useEffect(() => {
     // Skip the login screen if a session is already saved
     Promise.all([AsyncStorage.getItem("user"), AsyncStorage.getItem("refreshToken")])
-      .then(([user, token]) => setInitialRoute(user && token ? "Main" : "Login"))
+      .then(([user, token]) => {
+        if (user && token) skipIntro(); // the opening is for people arriving at the login page
+        setInitialRoute(user && token ? "Main" : "Login");
+      })
       .catch(() => setInitialRoute("Login"));
     setSessionExpiredHandler(() => {
       if (!nav.isReady() || nav.getCurrentRoute()?.name === "Login") return;

@@ -14,6 +14,18 @@ export const C = {
   plumSoft: "#F8E6F1",
 };
 
+// Opening animation and login page: the launch film's colours
+export const BRAND = {
+  red: "#8F181B",
+  deep: "#620000",
+  pin: "#5C0505",
+  dot: "#E87508",
+  peach: "#FBD3B6",
+  cream: "#FFF7EF",
+  map: "#F2EDE6",
+  mapLine: "#DED2C4",
+};
+
 // Light weights are for large city names, bold for actions.
 export const F = {
   poster: "Anton_400Regular",   // the giant place name behind the jeep

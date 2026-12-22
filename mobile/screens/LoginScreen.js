@@ -1,12 +1,13 @@
-import React, { useState } from "react";
-import { Pressable, ScrollView, View, useWindowDimensions } from "react-native";
+import React, { useRef, useState } from "react";
+import { Platform, Pressable, ScrollView, View, useWindowDimensions } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { friendlyError, publicApi, saveSession } from "../lib/api";
 import { plural } from "../lib/format";
-import Scene from "../components/Scene";
-import Stage, { HAS_3D } from "../components/Stage";
+import Film from "../components/Film";
+import Intro, { introPending } from "../components/Intro";
+import RoadMap from "../components/RoadMap";
 import { Button, Chip, Field, FieldError, Label, Segments, T, useWide } from "../components/ui";
-import { C, F, R } from "../theme";
+import { BRAND, C, F, R } from "../theme";
 
 // Same rules as the backend, so most mistakes are caught before sending
 const EMAIL_RE = /^[a-z0-9._%+-]+@thapar\.edu$/;
@@ -19,36 +20,26 @@ function passwordProblem(pw) {
   return null;
 }
 
-const FRIENDS = [{ id: 1, you: true }, { id: 2 }, { id: 3 }, { id: 4 }];
-const PLACES = ["Chandigarh", "Delhi", "Ludhiana"];
-
-function Poster({ height, wide }) {
-  const [flat, setFlat] = useState(!HAS_3D);
-  const size = wide ? Math.min(150, height * 0.19) : 62;
-  const words = (
-    <T heading style={{ fontFamily: F.poster, color: "#fff", fontSize: size, lineHeight: size * 1.14, textTransform: "uppercase" }}>
-      {wide ? "Go home\ntogether" : "Go home together"}
-    </T>
-  );
-  if (flat) {
-    return (
-      <Scene sky="dusk" height={height} driving riders={4} jeepWidth={wide ? 260 : 150} jeepX={0.55}>
-        <View style={{ padding: wide ? 48 : 20 }}>{words}</View>
-      </Scene>
-    );
-  }
+function Poster({ width, height, wide }) {
   return (
-    <View style={{ height, backgroundColor: "#060913", overflow: "hidden" }}>
-      <View style={{ position: "absolute", left: wide ? 48 : 20, right: 12, top: wide ? undefined : 18, bottom: wide ? 104 : undefined }}>{words}</View>
-      <Stage mode="road" riders={FRIENDS} labels={PLACES} labelRange={wide ? [0.08, 0.36] : [0.6, 0.86]} onFail={() => setFlat(true)} />
-      {wide ? <T style={{ position: "absolute", zIndex: 1, left: 50, bottom: 48, color: "#C9D3EA", fontSize: 18, lineHeight: 26, maxWidth: 420 }}>Share a cab with Thapar students heading your way.</T> : null}
+    <View style={{ height, backgroundColor: BRAND.red, overflow: "hidden" }}>
+      <RoadMap width={width} height={height} cx={wide ? 0.52 : 0.56} cy={wide ? 0.66 : 0.78} scale={wide ? Math.min(0.72, width / 960) : 0.42} drive />
+      <View style={{ padding: wide ? 48 : 20, paddingTop: wide ? 52 : 24, gap: wide ? 12 : 4, pointerEvents: "none" }}>
+        <T heading style={{ fontFamily: F.displayBold, color: "#fff", fontSize: wide ? Math.min(54, width / 13) : 32, lineHeight: wide ? 60 : 37, letterSpacing: wide ? -1.6 : -0.7 }}>Ride together, safely.</T>
+        <T style={{ color: BRAND.peach, fontSize: wide ? 19 : 15, lineHeight: wide ? 27 : 21, maxWidth: 480 }}>Share a cab with Thapar students heading your way.</T>
+      </View>
     </View>
   );
 }
 
+const POSTER = 0.55; // share of the width on desktop
+
 export default function LoginScreen({ navigation }) {
   const wide = useWide();
-  const { height } = useWindowDimensions();
+  const { width, height } = useWindowDimensions();
+  const scroll = useRef(null);
+  const filmY = useRef(0);
+  const [intro, setIntro] = useState(introPending);
   const [mode, setMode] = useState("login");
   const [f, setF] = useState({ email: "", password: "", name: "", rollNo: "", gender: "", year: "" });
   const [errs, setErrs] = useState({});
@@ -89,8 +80,8 @@ export default function LoginScreen({ navigation }) {
 
   const form = (
     <View style={{ width: "100%", maxWidth: 420, alignSelf: "center", gap: 18 }}>
-      <T style={{ fontFamily: F.displayBold, fontSize: 24, lineHeight: 30, letterSpacing: -0.4, color: C.ink }}>RideShare</T>
-      <Segments value={mode} onChange={switchMode} options={[{ key: "login", label: "Log in" }, { key: "register", label: "Create account" }]} />
+      <T style={{ fontFamily: F.displayBold, fontSize: 24, lineHeight: 30, letterSpacing: -0.4, color: BRAND.red }}>RideShare</T>
+      <Segments accent={BRAND.red} value={mode} onChange={switchMode} options={[{ key: "login", label: "Log in" }, { key: "register", label: "Create account" }]} />
 
       {error ? (
         <View role="alert" style={{ flexDirection: "row", gap: 10, backgroundColor: C.redSoft, borderRadius: R.field, padding: 14 }}>
@@ -133,23 +124,35 @@ export default function LoginScreen({ navigation }) {
           </View>
         </View>
       ) : null}
-      <Button title={joining ? "Create account" : "Log in"} loading={loading} onPress={submit} />
+      <Button kind="brand" title={joining ? "Create account" : "Log in"} loading={loading} onPress={submit} />
+      {!joining && Platform.OS === "web" ? (
+        <Pressable role="link" onPress={() => scroll.current?.scrollTo({ y: filmY.current, animated: true })} style={{ alignSelf: "center", flexDirection: "row", gap: 8, alignItems: "center", minHeight: 44 }}>
+          <Ionicons name="play-circle" size={20} color={BRAND.red} />
+          <T style={{ fontFamily: F.bold, color: BRAND.red }}>Watch the RideShare film</T>
+        </Pressable>
+      ) : null}
       {joining ? <T v="small">Your name, year and connections are visible to other Thapar students on RideShare.</T> : null}
     </View>
   );
 
-  if (wide) {
-    return (
-      <View style={{ flex: 1, flexDirection: "row", backgroundColor: "#fff" }}>
-        <View style={{ flex: 1.25 }}><Poster height={height} wide /></View>
-        <ScrollView style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1, justifyContent: "center", padding: 48 }} keyboardShouldPersistTaps="handled">{form}</ScrollView>
-      </View>
-    );
-  }
-  return (
-    <ScrollView style={{ flex: 1, backgroundColor: "#fff" }} keyboardShouldPersistTaps="handled">
-      <Poster height={joining ? 200 : 330} />
+  const page = wide ? (
+    <View style={{ flexDirection: "row", backgroundColor: "#fff" }}>
+      <View style={{ width: Math.round(width * POSTER), backgroundColor: BRAND.red }}><Poster width={width * POSTER} height={height} wide /></View>
+      <View style={{ flex: 1, minHeight: height, justifyContent: "center", padding: 48 }}>{form}</View>
+    </View>
+  ) : (
+    <View>
+      <Poster width={width} height={joining ? 210 : 320} />
       <View style={{ padding: 20, paddingTop: 24, paddingBottom: 48 }}>{form}</View>
-    </ScrollView>
+    </View>
+  );
+  return (
+    <View style={{ flex: 1 }}>
+      <ScrollView ref={scroll} style={{ flex: 1, backgroundColor: "#fff" }} keyboardShouldPersistTaps="handled">
+        {page}
+        <View onLayout={(e) => { filmY.current = e.nativeEvent.layout.y; }}><Film /></View>
+      </ScrollView>
+      {intro ? <Intro landX={wide ? POSTER + (1 - POSTER) / 2 : 0.5} onDone={() => setIntro(false)} /> : null}
+    </View>
   );
 }
